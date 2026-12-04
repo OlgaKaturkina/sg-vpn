@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,6 +27,21 @@ internal static class NetworkChecks
             if (args.Length == 1 && args[0] == "--provider-rejection") { CheckProviderRejection(); return 0; }
             if (args.Length == 1 && args[0] == "--saved-account") { CheckSavedAccount(); return 0; }
             if (args.Length == 1 && args[0] == "--system-profile") { CheckSystemProfile(); return 0; }
+            if (args.Length == 2 && args[0] == "--published-update")
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(100)))
+                {
+                    var release = ReleaseUpdate.Check(null, timeout.Token, new Version(1, 2, 0, 0)).GetAwaiter().GetResult();
+                    Assert(release != null && release.Version.ToString(3) == args[1], "The published update did not match.");
+                    Console.WriteLine("PASS latest public GitHub release " + release.Version.ToString(3));
+                    string path = release.Download(null, timeout.Token).GetAwaiter().GetResult();
+                    File.Delete(path);
+                    Directory.Delete(Path.GetDirectoryName(path));
+                    Console.WriteLine("PASS public GitHub update metadata, installer download, SHA-256 and file version");
+                }
+                return 0;
+            }
             if (args.Length == 1 && args[0] == "--antigravity-diagnostics")
             {
                 var probes = AntigravityDiagnostics.Hosts.Select(host =>
@@ -48,6 +64,7 @@ internal static class NetworkChecks
             if (args.Length == 1 && args[0] == "--ui") { CheckUi(); CheckTrayLifecycle(); return 0; }
             CheckAmneziaStartup();
             CheckConnectionLogAndOutage();
+            CheckReleaseUpdate();
             CheckVault();
             CheckRelay();
             CheckConcurrentRelayShutdown();
@@ -64,6 +81,62 @@ internal static class NetworkChecks
             Console.Error.WriteLine(error.GetType().Name + ": " + error.Message);
             return 1;
         }
+    }
+
+    private static void CheckReleaseUpdate()
+    {
+        string binary = typeof(NetworkChecks).Assembly.Location;
+        string digest;
+        using (var stream = File.OpenRead(binary))
+        using (var hash = SHA256.Create()) digest = "sha256:" + BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "");
+        var version = ReleaseUpdate.InstalledVersion;
+        string tag = "v" + version.ToString(3);
+        string url = "https://github.com/OlgaKaturkina/sg-vpn/releases/download/" + tag + "/" + ReleaseUpdate.AssetName;
+        string json = new JavaScriptSerializer().Serialize(new
+        {
+            tag_name = tag,
+            draft = false,
+            prerelease = false,
+            assets = new[] {
+                new { name = ReleaseUpdate.AssetName, state = "uploaded", browser_download_url = url,
+                    size = new FileInfo(binary).Length, digest }
+            }
+        });
+        var older = new Version(version.Major, version.Minor, version.Build - 1, 0);
+        var release = ReleaseUpdate.Parse(json, older);
+        Assert(release != null && release.Version == version && release.DownloadUri.AbsoluteUri == url, "Update discovery failed.");
+        Assert(ReleaseUpdate.Parse(json, version) == null &&
+            ReleaseUpdate.Parse(json, new Version(version.Major, version.Minor, version.Build + 1, 0)) == null &&
+            ReleaseUpdate.Parse(json.Replace("\"prerelease\":false", "\"prerelease\":true"), older) == null &&
+            ReleaseUpdate.Parse(json.Replace("\"draft\":false", "\"draft\":true"), older) == null,
+            "An equal, older, draft or prerelease version was offered.");
+        foreach (string invalid in new[] { json.Replace(digest, "sha256:broken"),
+            json.Replace("https://github.com/", "https://example.test/"), json.Replace("uploaded", "new"),
+            json.Replace(ReleaseUpdate.AssetName, "other.exe") })
+        {
+            bool rejected = false;
+            try { ReleaseUpdate.Parse(invalid, older); }
+            catch (ProxyFailure) { rejected = true; }
+            Assert(rejected, "Invalid update metadata was accepted.");
+        }
+        Assert(ReleaseUpdate.IsDownloadRedirect(new Uri("https://release-assets.githubusercontent.com/fixture")) &&
+            !ReleaseUpdate.IsDownloadRedirect(new Uri("http://release-assets.githubusercontent.com/fixture")) &&
+            !ReleaseUpdate.IsDownloadRedirect(new Uri("https://release-assets.githubusercontent.com.example.test/fixture")),
+            "An update redirect crossed the release download boundary.");
+        release.Verify(binary);
+        string candidate = Path.GetTempFileName();
+        try
+        {
+            byte[] modified = File.ReadAllBytes(binary);
+            modified[modified.Length - 1] ^= 1;
+            File.WriteAllBytes(candidate, modified);
+            bool rejected = false;
+            try { release.Verify(candidate); }
+            catch (ProxyFailure) { rejected = true; }
+            Assert(rejected, "An altered update installer was accepted.");
+        }
+        finally { File.Delete(candidate); }
+        Console.WriteLine("PASS update version comparison, trusted release URLs and rejection of a tampered installer");
     }
 
     private static void CheckAmneziaImport()
@@ -720,6 +793,10 @@ internal static class NetworkChecks
             CheckBounds(system);
             CheckBounds(credentials);
             CheckBounds(sites);
+            var updates = window.Controls.OfType<Panel>().SelectMany(panel => panel.Controls.OfType<Button>())
+                .Single(button => button.Text == "Проверить обновления");
+            Assert(updates.Enabled && TextRenderer.MeasureText(updates.Text, updates.Font).Width + 16 < updates.Width,
+                "The update button is blocked or clipped at launch.");
             Assert(window.Controls.OfType<Button>().Any(control => control.Text == "Исключения для сайтов") &&
                 sites.Controls.OfType<TextBox>().Any(control => control.Multiline), "Site exclusions are not editable in the UI.");
             var editor = sites.Controls.OfType<TextBox>().Single();

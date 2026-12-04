@@ -16,7 +16,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.2.12.0")]
+[assembly: AssemblyFileVersion("1.2.13.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -27,7 +27,7 @@ internal sealed class SgWindow : Form
     private readonly Label state, detail, exit, endpoint, notice;
     private readonly SoftButton toggle, releaseLock, openBrowser, check, editCredentials;
     private readonly SoftButton closeApp;
-    private readonly SoftButton checkAntigravity;
+    private readonly SoftButton checkAntigravity, updateButton;
     private readonly ComboBox browserChoice, mode;
     private readonly Label upstream;
     private readonly System.Windows.Forms.Timer monitor;
@@ -38,6 +38,10 @@ internal sealed class SgWindow : Form
     private SystemTunnel tunnel;
     private BrowserSession browser;
     private AntigravityCheckWindow diagnostics;
+    private ReleaseUpdate availableUpdate;
+    private CancellationTokenSource updateOperation;
+    internal ReleaseUpdate UpdateToInstall { get; private set; }
+    internal string UpdateInstaller { get; private set; }
     private CancellationTokenSource pending;
     private ExitInfo verified;
     private ConnectionLog activeLog;
@@ -93,6 +97,15 @@ internal sealed class SgWindow : Form
         closeApp.FlatAppearance.BorderSize = 0;
         closeApp.AccessibleDescription = "Отключает SG VPN, снимает его Kill Switch и завершает приложение.";
         closeApp.Click += delegate { ExitApplication(); };
+        updateButton = Button(sidebar, "Проверить обновления", null, 27, 553, 211, 40, false);
+        updateButton.BackColor = Accent;
+        updateButton.ForeColor = SgColors.White;
+        updateButton.FlatAppearance.BorderColor = SgColors.OnRed;
+        updateButton.Click += async delegate
+        {
+            if (availableUpdate == null) await CheckForUpdate(true);
+            else await InstallUpdate();
+        };
 
         var heading = Label(this, "Подключение", 293, 27, 222, 43);
         heading.Font = new Font("Segoe UI", 22, FontStyle.Bold);
@@ -176,7 +189,7 @@ internal sealed class SgWindow : Form
             finally { checkingCarrier = false; }
         };
         monitor.Start();
-        Shown += delegate
+        Shown += async delegate
         {
             try
             {
@@ -191,6 +204,7 @@ internal sealed class SgWindow : Form
                 log.Step("Учётные данные Windows");
                 ShowFailure("Хранилище Windows недоступно. Откройте «Учётные данные IPRoyal» и повторите попытку.", log, error);
             }
+            await CheckForUpdate(false);
         };
         var trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("Открыть SG VPN", null, delegate { RestoreWindow(); });
@@ -201,7 +215,13 @@ internal sealed class SgWindow : Form
             if (args.Button == MouseButtons.Left) RestoreWindow();
         };
         FormClosing += HandleFormClosing;
-        Disposed += delegate { trayIcon.Dispose(); trayMenu.Dispose(); monitor.Dispose(); };
+        Disposed += delegate
+        {
+            if (updateOperation != null) updateOperation.Cancel();
+            trayIcon.Dispose();
+            trayMenu.Dispose();
+            monitor.Dispose();
+        };
     }
 
     private void RestoreWindow()
@@ -218,6 +238,83 @@ internal sealed class SgWindow : Form
         if (exitRequested) return;
         exitRequested = true;
         Close();
+    }
+
+    private async Task CheckForUpdate(bool manual)
+    {
+        if (closing || exitRequested || updateOperation != null) return;
+        var operation = new CancellationTokenSource();
+        updateOperation = operation;
+        updateButton.Text = "Проверяем обновления…";
+        RefreshControls();
+        try
+        {
+            availableUpdate = await ReleaseUpdate.Check(UpdateProxy(), operation.Token);
+            if (!closing && !exitRequested && manual && availableUpdate == null)
+                ShowUpdateMessage("Установлена актуальная версия " + ReleaseUpdate.InstalledVersion.ToString(3) + ".");
+        }
+        catch (Exception error)
+        {
+            if (!IsUpdateError(error)) throw;
+            if (!closing && !exitRequested && manual)
+                ShowUpdateMessage(error is ProxyFailure ? error.Message :
+                    "Не удалось проверить обновления. Проверьте доступ к GitHub и повторите попытку.");
+        }
+        finally { FinishUpdateOperation(operation); }
+    }
+
+    private async Task InstallUpdate()
+    {
+        var release = availableUpdate;
+        if (release == null || updateOperation != null || pending != null || exitRequested) return;
+        var confirmed = MessageBox.Show(this, "Скачать и установить SG VPN " + release.Version.ToString(3) +
+            "? Перед запуском установщика SG VPN завершит работу и отключит текущий сеанс, если он активен.",
+            "Обновление SG VPN", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+        if (confirmed != DialogResult.Yes || pending != null || exitRequested) return;
+
+        var operation = new CancellationTokenSource();
+        updateOperation = operation;
+        updateButton.Text = "Скачиваем обновление…";
+        RefreshControls();
+        string file = null;
+        try { file = await release.Download(UpdateProxy(), operation.Token); }
+        catch (Exception error)
+        {
+            if (!IsUpdateError(error)) throw;
+            if (!closing && !exitRequested)
+                ShowUpdateMessage(error is ProxyFailure ? error.Message :
+                    "Не удалось скачать установщик. Проверьте доступ к GitHub и повторите попытку.");
+        }
+        finally { FinishUpdateOperation(operation); }
+
+        if (file == null || closing || exitRequested) return;
+        UpdateToInstall = release;
+        UpdateInstaller = file;
+        ExitApplication();
+    }
+
+    private string UpdateProxy() { return relay == null ? null : "http://" + relay.Address; }
+
+    private void FinishUpdateOperation(CancellationTokenSource operation)
+    {
+        updateOperation = null;
+        operation.Dispose();
+        if (closing || exitRequested || IsDisposed) return;
+        updateButton.Text = availableUpdate == null ? "Проверить обновления" :
+            "Обновить до " + availableUpdate.Version.ToString(3);
+        RefreshControls();
+    }
+
+    private static bool IsUpdateError(Exception error)
+    {
+        return error is ProxyFailure || error is WebException || error is IOException ||
+            error is UnauthorizedAccessException || error is OperationCanceledException;
+    }
+
+    private void ShowUpdateMessage(string message)
+    {
+        if (!IsDisposed)
+            MessageBox.Show(this, message, "Обновление SG VPN", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private void HandleFormClosing(object sender, FormClosingEventArgs args)
@@ -240,6 +337,7 @@ internal sealed class SgWindow : Form
             }
         }
         closing = true;
+        if (updateOperation != null) updateOperation.Cancel();
         Disconnect();
     }
 
@@ -605,6 +703,7 @@ internal sealed class SgWindow : Form
         releaseLock.Enabled = !stopping;
         closeApp.Enabled = !exitRequested;
         checkAntigravity.Enabled = !busy && !exitRequested;
+        updateButton.Enabled = updateOperation == null && !busy && !exitRequested;
         openBrowser.Enabled = !SystemMode && active && !busy && browserChoice.Items.Count != 0;
         browserChoice.Enabled = !SystemMode && !busy && browserChoice.Items.Count != 0;
         check.Enabled = active && !busy && (tunnel == null || tunnel.Running);
@@ -797,6 +896,8 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+        ReleaseUpdate update = null;
+        string installer = null;
         using (var singleton = new Mutex(false, @"Local\SG VPN Public"))
         {
             bool acquired;
@@ -810,9 +911,26 @@ internal static class Program
                 MessageBox.Show("SG VPN уже запущен.", "SG VPN", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }
-            try { using (var window = new SgWindow(connectSystem, connectHttp)) Application.Run(window); }
+            try
+            {
+                using (var window = new SgWindow(connectSystem, connectHttp))
+                {
+                    Application.Run(window);
+                    update = window.UpdateToInstall;
+                    installer = window.UpdateInstaller;
+                }
+            }
             finally { singleton.ReleaseMutex(); }
         }
+        if (update != null)
+            try { update.Launch(installer); }
+            catch (Exception error)
+            {
+                if (!(error is ProxyFailure || error is IOException || error is Win32Exception ||
+                    error is UnauthorizedAccessException)) throw;
+                MessageBox.Show("Установщик не запустился. Откройте SG VPN для повторной попытки.",
+                    "Обновление SG VPN", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
         return 0;
     }
 }
