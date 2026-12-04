@@ -1,0 +1,11 @@
+/build/
+/release/
+/dist/
+*.exe
+*.dll
+*.pbprofile
+*.log
+*.tmp
+*.db
+.env
+.env.*

@@ -1,0 +1,866 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Web.Script.Serialization;
+
+internal static class NetworkChecks
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try
+        {
+            Credentials.Profile = ProxyProfile.Parse("203.0.113.10", "3128", "1080");
+            if (args.Length == 1 && args[0] == "--hold") { Thread.Sleep(60000); return 0; }
+            if (args.Length == 2 && args[0] == "--crash-host") { RunCrashHost(args[1]); return 0; }
+            if (args.Length == 1 && args[0] == "--provider-rejection") { CheckProviderRejection(); return 0; }
+            if (args.Length == 1 && args[0] == "--saved-account") { CheckSavedAccount(); return 0; }
+            if (args.Length == 1 && args[0] == "--system-profile") { CheckSystemProfile(); return 0; }
+            if (args.Length == 1 && args[0] == "--amnezia-import")
+            {
+                var saved = AmneziaSiteImport.Read();
+                var entries = SiteExclusions.Parse(String.Join(Environment.NewLine, saved));
+                Assert(entries.Length > 0, "No exclusions were found in the installed Amnezia client.");
+                Console.WriteLine("PASS installed Amnezia exclusion list: " + saved.Length + " read, " + entries.Length + " importable, " +
+                    entries.Count(SiteExclusions.IsAddressRange) + " IP addresses or ranges");
+                return 0;
+            }
+            if (args.Length == 1 && args[0] == "--ui") { CheckUi(); CheckTrayLifecycle(); return 0; }
+            CheckAmneziaStartup();
+            CheckConnectionLogAndOutage();
+            CheckVault();
+            CheckRelay();
+            CheckAmneziaImport();
+            CheckSiteExclusions();
+            CheckFailure();
+            CheckCrash();
+            CheckUi();
+            CheckTrayLifecycle();
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error.GetType().Name + ": " + error.Message);
+            return 1;
+        }
+    }
+
+    private static void CheckAmneziaImport()
+    {
+        byte[] registryValue;
+        using (var stream = new MemoryStream())
+        {
+            WriteQtNumber(stream, 8);
+            WriteQtNumber(stream, 3);
+            WriteQtText(stream, "sample.test");
+            WriteQtNumber(stream, 11);
+            WriteQtNumber(stream, 1);
+            WriteQtText(stream, "192.0.2.10");
+            WriteQtText(stream, "198.51.100.9");
+            WriteQtNumber(stream, 10);
+            WriteQtText(stream, "");
+            WriteQtText(stream, ".ru");
+            WriteQtNumber(stream, 11);
+            WriteQtNumber(stream, 0);
+            registryValue = Encoding.Unicode.GetBytes("@Variant(" +
+                Encoding.GetEncoding(28591).GetString(stream.ToArray()) + ")\0");
+        }
+        var imported = AmneziaSiteImport.Decode(registryValue);
+        Assert(imported.SequenceEqual(new[] { "sample.test", "198.51.100.9", ".ru" }),
+            "Amnezia import lost entries or included cached addresses.");
+        Assert(SiteExclusions.Parse(String.Join("\n", imported)).SequenceEqual(new[] { "sample.test", "198.51.100.9/32" }),
+            "The built-in .ru rule was duplicated or an imported entry was lost.");
+        Assert(AmneziaSiteImport.Decode(null).Length == 0, "Missing Amnezia settings did not yield an empty list.");
+        bool rejected = false;
+        try { AmneziaSiteImport.Decode(registryValue.Take(registryValue.Length - 6).ToArray()); }
+        catch (ProxyFailure) { rejected = true; }
+        Assert(rejected, "A truncated Amnezia list was accepted.");
+        Console.WriteLine("PASS Qt Amnezia import, explicit IP address and exclusion of cached addresses");
+    }
+
+    private static void WriteQtNumber(Stream stream, int number)
+    {
+        for (int shift = 24; shift >= 0; shift -= 8) stream.WriteByte((byte)(number >> shift));
+    }
+
+    private static void WriteQtText(Stream stream, string text)
+    {
+        byte[] bytes = Encoding.BigEndianUnicode.GetBytes(text);
+        WriteQtNumber(stream, bytes.Length);
+        stream.Write(bytes, 0, bytes.Length);
+    }
+
+    private static void CheckConnectionLogAndOutage()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "SGVpnChecks-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(folder, "connection.log");
+        var log = new ConnectionLog("Системное подключение", path);
+        try
+        {
+            log.Step("Проверка маршрута");
+            log.Fail("Прокси недоступен.", new WebException("secret-test-value",
+                new SocketException((int)SocketError.ConnectionRefused), WebExceptionStatus.ConnectFailure, null));
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+            using (var window = new SgWindow())
+            using (var tunnel = new SystemTunnel())
+            {
+                var type = typeof(SgWindow);
+                var tunnelField = type.GetField("tunnel", instance);
+                tunnelField.SetValue(window, tunnel);
+                type.GetField("activeLog", instance).SetValue(window, log);
+                log.Step("Сеанс");
+                var outage = type.GetMethod("ShowOutage", instance);
+                outage.Invoke(window, new object[] { "Локальный API Amnezia не ответил." });
+                outage.Invoke(window, new object[] { "Повторный сигнал." });
+                Assert(ReferenceEquals(tunnelField.GetValue(window), tunnel), "Outage detached the system tunnel.");
+                var notice = (Label)type.GetField("notice", instance).GetValue(window);
+                Assert(notice.Text == "Kill Switch включён.", "Outage did not display that the kill switch stayed enabled.");
+                type.GetMethod("ReleaseNetworkLock", instance).Invoke(window, new object[] { window, EventArgs.Empty });
+                Assert(tunnelField.GetValue(window) == null, "Explicit unblock did not detach the system tunnel.");
+            }
+            string[] lines = File.ReadAllLines(path);
+            Assert(lines.Any(line => line.Contains("Проверка маршрута") && line.Contains("ConnectionRefused") &&
+                line.Contains("ConnectFailure")), "Connection log lost the failed stage or network error codes.");
+            Assert(!lines.Any(line => line.Contains("secret-test-value")), "Connection log exposed a raw exception message.");
+            Assert(lines.Count(line => line.Contains("Обрыв связи") && line.Contains("Kill Switch остаётся включён")) == 1 &&
+                !lines.Any(line => line.Contains("Повторный сигнал")), "Outage was not recorded once with the retained kill switch.");
+            Assert(lines.Any(line => line.Contains("Kill Switch SG VPN снят")), "Explicit unblock was not recorded.");
+            File.WriteAllBytes(path, new byte[1024 * 1024]);
+            log.Record("Проверка ротации.");
+            Assert(new FileInfo(path + ".1").Length == 1024 * 1024 &&
+                File.ReadAllText(path).Contains("Проверка ротации."), "Connection log did not rotate.");
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".1");
+            if (Directory.Exists(folder)) Directory.Delete(folder);
+        }
+        Console.WriteLine("PASS connection log, safe diagnostics, rotation and keeping the system session on outage");
+    }
+
+    private static void CheckAmneziaStartup()
+    {
+        Assert(AmneziaProxy.ParsePort("{\"status\":\"ok\",\"proxyPort\":10813}") == 10813,
+            "Amnezia's active proxy port was not read.");
+        Assert(AmneziaProxy.ParsePort("{\"status\":\"ok\",\"proxyPort\":null}") == 0,
+            "Amnezia's idle API was treated as unavailable.");
+        foreach (string malformed in new[] { "\\", "null", "{}", "{\"status\":\"error\",\"proxyPort\":10808}",
+            "{\"status\":\"ok\",\"proxyPort\":99999}", "{\"status\":\"ok\",\"proxyPort\":{} }" })
+            Assert(!AmneziaProxy.ParsePort(malformed).HasValue, "An invalid API response became an active proxy.");
+
+        Func<int> unexpected = () => { throw new InvalidOperationException("Unexpected Amnezia startup action."); };
+        Assert(AmneziaProxy.EnsureCore(CancellationToken.None, () => 10813, () => unexpected(), unexpected, unexpected) == 10813,
+            "An already running proxy was treated as a new startup.");
+        int postRequests = 0;
+        int port = AmneziaProxy.EnsureCore(CancellationToken.None, () => 0, () => { postRequests++; return null; },
+            unexpected, () => 10814);
+        Assert(port == 10814 && postRequests == 1, "Idle API did not report completion of the new startup.");
+        Assert(AmneziaProxy.EnsureCore(CancellationToken.None, () => null, () => unexpected(), () => 10815, unexpected) == 10815,
+            "A missing API did not report startup through the Amnezia window.");
+        bool cancelled = false;
+        try { AmneziaProxy.EnsureCore(new CancellationToken(true), () => unexpected(), () => unexpected(), unexpected, unexpected); }
+        catch (OperationCanceledException) { cancelled = true; }
+        Assert(cancelled, "A cancelled connection tried to start Amnezia.");
+        using (var pending = new CancellationTokenSource())
+        {
+            cancelled = false;
+            try
+            {
+                AmneziaProxy.EnsureCore(pending.Token, () => 0, () => null, unexpected,
+                    () => { pending.Cancel(); return 10816; });
+            }
+            catch (OperationCanceledException) { cancelled = true; }
+            Assert(cancelled, "A cancelled startup was marked ready to use.");
+        }
+
+        var listener = Listen();
+        try
+        {
+            string executable = Assembly.GetExecutingAssembly().Location;
+            Assert(SystemTunnel.LocalPortOwner(Endpoint(listener).Port, executable) == Process.GetCurrentProcess().Id,
+                "Windows listener ownership did not resolve to the expected executable.");
+            Assert(SystemTunnel.LocalPortOwner(Endpoint(listener).Port, "AmneziaVPN.exe") == 0,
+                "An unrelated loopback listener was trusted as Amnezia.");
+        }
+        finally { listener.Stop(); }
+        Console.WriteLine("PASS Amnezia autostart selection, cancellation and loopback owner validation");
+    }
+
+    private static void CheckSystemProfile()
+    {
+        Assert(SystemTunnel.VerifyEngine(SystemTunnel.EnginePath), "System engine checksum mismatch.");
+        TunRoutes.CheckLayout();
+        TunSessionGuard.CheckLayout();
+        var networkThatStaysOutside = new[] { "10.0.0.0/8", "203.0.113.7/32", "2001:db8::7/128" };
+        var ranges = TunRoutes.PublicRoutes(networkThatStaysOutside.Select(TunRoutes.Prefix.Parse)).ToArray();
+        foreach (string outside in networkThatStaysOutside)
+            Assert(!ranges.Any(prefix => prefix.Contains(TunRoutes.Prefix.Parse(outside))), "Excluded destination is captured: " + outside);
+        foreach (string inside in new[] { "1.1.1.1/32", "203.0.113.10/32", "2606:4700::1111/128", "203.0.113.8/32" })
+            Assert(ranges.Count(prefix => prefix.Contains(TunRoutes.Prefix.Parse(inside))) == 1, "Expected exactly one active route: " + inside);
+        byte[] reply = SystemTunnel.IpQuery().Concat(new byte[] { 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 203, 0, 113, 10 }).ToArray();
+        reply[2] |= 0x80;
+        reply[7] = 1;
+        Assert(SystemTunnel.IpAnswer(reply, IPAddress.Parse(HttpRelay.UpstreamAddress)), "UDP egress response was not verified.");
+        Assert(!SystemTunnel.IpAnswer(reply, IPAddress.Loopback) && !SystemTunnel.IpAnswer(reply.Take(20).ToArray(), IPAddress.Parse(HttpRelay.UpstreamAddress)),
+            "A wrong or truncated UDP response was approved.");
+        Console.WriteLine("PASS x64 ABI, IPv4/IPv6 route exclusions, UDP egress response validation");
+
+        using (var job = new BrowserSession())
+        using (var timeout = new CancellationTokenSource(35000))
+        {
+            var creds = new NetworkCredential("fixture", Guid.NewGuid().ToString("N"));
+            string config = SystemTunnel.Config(creds, 10808, 18792, "SG VPN TUN fixture", new string[0], "Ethernet");
+            using (var check = SystemTunnel.Launch(job, SystemTunnel.EnginePath, "check", config, timeout.Token))
+                Assert(check.WaitForExit(7000) && check.ExitCode == 0, "sing-box rejected the TUN profile.");
+            Console.WriteLine("PASS locked-down in-memory configuration pipe and sing-box TUN profile validation");
+            CheckNestedSocks(job, creds, timeout.Token);
+            CheckSystemSiteExclusions(job, creds, timeout.Token);
+        }
+    }
+
+    private static void CheckSiteExclusions()
+    {
+        string[] sites = SiteExclusions.Parse("HTTPS://Example.test/page\r\n*.second.test\nexample.test.\nпример.рф");
+        Assert(sites.SequenceEqual(new[] { "example.test", "second.test", "xn--e1afmkfd.xn--p1ai" }), "Site normalization or deduplication failed.");
+        Assert(SiteExclusions.IsDirect(sites, new Uri("https://sub.example.test/")), "A selected subdomain was not excluded.");
+        Assert(!SiteExclusions.IsDirect(sites, new Uri("https://other-example.test/")) &&
+            !SiteExclusions.IsDirect(sites, new Uri("https://example.test:8080/")) &&
+            !SiteExclusions.IsDirect(new[] { "cloudflare.com" }, new Uri(HttpRelay.CheckUrl)), "Exclusions captured extra traffic.");
+        var addresses = SiteExclusions.Parse("10.0.14.31\n198.51.100.9/24\n2001:db8::5");
+        Assert(addresses.SequenceEqual(new[] { "10.0.14.31/32", "198.51.100.0/24", "2001:db8::5/128" }) &&
+            SiteExclusions.IsDirect(addresses, new Uri("https://[2001:db8::5]/")) &&
+            SiteExclusions.IsDirect(addresses, new Uri("https://198.51.100.200/")) &&
+            !SiteExclusions.IsDirect(addresses, new Uri("https://198.51.101.200/")) &&
+            !SiteExclusions.IsDirect(SiteExclusions.Parse("1.1.1.0/24"), new Uri("https://1.1.1.1/")),
+            "IP exclusions or the protected exit address were handled incorrectly.");
+        foreach (string invalid in new[] { "10.0.14.31/33", "*", "https://user@example.test", "https://example.test:8080", HttpRelay.CheckHost })
+        {
+            bool rejected = false;
+            try { SiteExclusions.Parse(invalid); }
+            catch (ProxyFailure) { rejected = true; }
+            Assert(rejected, "An invalid exclusion was accepted.");
+        }
+
+        var upstream = Listen();
+        var direct = Listen();
+        var credential = new NetworkCredential("fixture", "fixture");
+        try
+        {
+            using (var relay = new HttpRelay(credential, Endpoint(upstream), 0, sites,
+                (client, target) => client.ConnectAsync("localhost", Endpoint(direct).Port)))
+            {
+                var server = Task.Run(() =>
+                {
+                    using (var request = Accept(direct))
+                    {
+                        var stream = request.GetStream();
+                        string header = ReadHeader(stream);
+                        Assert(header.StartsWith("GET /hello?test=1 HTTP/1.1\r\nHost: sub.example.test\r\n") &&
+                            header.IndexOf("Proxy-Authorization", StringComparison.OrdinalIgnoreCase) < 0,
+                            "Direct HTTP sent proxy credentials or the wrong request form.");
+                        Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    }
+                    using (var request = Accept(direct))
+                    {
+                        var stream = request.GetStream();
+                        Assert(ReadExact(stream, 4) == "ping", "Direct CONNECT forwarded a proxy header to the website.");
+                        Write(stream, "pong");
+                    }
+                    using (var request = Accept(upstream))
+                    {
+                        var stream = request.GetStream();
+                        string header = ReadHeader(stream);
+                        Assert(header.StartsWith("CONNECT other-example.test:443 "), "An unrelated domain bypassed the proxy.");
+                        CheckAuthorization(header, credential);
+                        Write(stream, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+                    }
+                });
+                using (var client = Local(relay.Port))
+                {
+                    var stream = client.GetStream();
+                    Write(stream, "GET http://sub.example.test/hello?test=1 HTTP/1.1\r\nHost: wrong.test\r\nProxy-Authorization: Basic fixture\r\n\r\n");
+                    Assert(ReadHeader(stream).StartsWith("HTTP/1.1 200"), "Direct HTTP request did not get the website response.");
+                    Assert(ReadExact(stream, 2) == "ok", "Direct HTTP response body was lost.");
+                }
+                using (var client = Local(relay.Port))
+                {
+                    var stream = client.GetStream();
+                    Write(stream, "CONNECT gitverse.ru:443 HTTP/1.1\r\nHost: gitverse.ru:443\r\n\r\n");
+                    Assert(ReadHeader(stream).StartsWith("HTTP/1.1 200"), "A .ru site did not bypass the HTTP proxy upstream.");
+                    Write(stream, "ping");
+                    Assert(ReadExact(stream, 4) == "pong", "Direct CONNECT did not relay data.");
+                }
+                using (var client = Local(relay.Port))
+                {
+                    var stream = client.GetStream();
+                    Write(stream, "CONNECT other-example.test:443 HTTP/1.1\r\nHost: other-example.test:443\r\n\r\n");
+                    Assert(ReadHeader(stream).StartsWith("HTTP/1.1 403"), "The normal proxy route was not preserved.");
+                }
+                Assert(server.Wait(5000), "HTTP exclusion fixtures did not complete.");
+            }
+        }
+        finally { direct.Stop(); upstream.Stop(); }
+        Console.WriteLine("PASS site ownership matching, direct HTTP and CONNECT, and upstream isolation");
+    }
+
+    private static void CheckSystemSiteExclusions(BrowserSession job, NetworkCredential credential, CancellationToken token)
+    {
+        int dnsPort;
+        using (var reservation = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+            dnsPort = ((IPEndPoint)reservation.Client.LocalEndPoint).Port;
+        int mixedPort = RandomPort();
+        var website = Listen();
+        try
+        {
+            int sitePort = Endpoint(website).Port;
+            string loopback = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback).Name;
+            var serializer = new JavaScriptSerializer();
+            var config = serializer.Deserialize<Dictionary<string, object>>(SystemTunnel.Config(
+                credential, 10808, 0, null, new[] { "example.test", "cloudflare.com", "127.0.0.1/32" }, loopback));
+            config["inbounds"] = new object[] {
+                new { type = "direct", tag = "sg-dns-fixture", listen = "127.0.0.1", listen_port = dnsPort,
+                    network = "udp", override_address = TunRoutes.Gateway4, override_port = 53 },
+                new { type = "mixed", tag = "sg-system", listen = "127.0.0.1", listen_port = mixedPort }
+            };
+            var dns = (Dictionary<string, object>)config["dns"];
+            var servers = (System.Collections.ArrayList)dns["servers"];
+            servers[0] = new { type = "hosts", tag = "sg-dns", predefined = new Dictionary<string, string> {
+                { "sub.example.test", "127.0.0.1" }, { "other-example.test", "127.0.0.1" },
+                { "auth.gitverse.ru", "127.0.0.1" }, { "gitverse.ru.unrelated.test", "127.0.0.1" },
+                { HttpRelay.CheckHost, "127.0.0.1" }
+            } };
+            var outbounds = (System.Collections.ArrayList)config["outbounds"];
+            outbounds[0] = new { type = "block", tag = "sg" };
+            var route = (Dictionary<string, object>)config["route"];
+            var rules = (System.Collections.ArrayList)route["rules"];
+            ((Dictionary<string, object>)rules[0])["inbound"] = "sg-dns-fixture";
+            ((Dictionary<string, object>)rules[2])["port"] = sitePort;
+            rules.Cast<Dictionary<string, object>>().Single(rule => rule.ContainsKey("ip_cidr") &&
+                rule.ContainsKey("outbound") && (string)rule["outbound"] == "sg-direct")["port"] = sitePort;
+
+            using (var engine = SystemTunnel.Launch(job, SystemTunnel.EnginePath, "run", serializer.Serialize(config), token))
+            {
+                Assert(WaitFor(() => !Refuses(mixedPort), 4000), "Site exclusion fixture did not bind.");
+                string synthetic = DnsFixtureAddress(dnsPort, "sub.example.test");
+                Assert(synthetic.StartsWith("198.19."), "System DNS did not assign a unique address to the excluded site.");
+                string zoneAddress = DnsFixtureAddress(dnsPort, "auth.gitverse.ru");
+                Assert(zoneAddress.StartsWith("198.19.") && zoneAddress != synthetic, "A .ru subdomain did not get its own direct address.");
+                Assert(DnsFixtureAddress(dnsPort, "other-example.test") == "127.0.0.1" &&
+                    DnsFixtureAddress(dnsPort, "gitverse.ru.unrelated.test") == "127.0.0.1" &&
+                    DnsFixtureAddress(dnsPort, HttpRelay.CheckHost) == "127.0.0.1", "An unrelated DNS answer or the IP checker was redirected.");
+                foreach (string address in new[] { synthetic, zoneAddress, "127.0.0.1" })
+                {
+                    var echo = Task.Run(() => { using (var conn = Accept(website)) Write(conn.GetStream(), ReadExact(conn.GetStream(), 4)); });
+                    using (var client = Local(mixedPort))
+                    {
+                        var stream = client.GetStream();
+                        Write(stream, "CONNECT " + address + ":" + sitePort + " HTTP/1.1\r\nHost: " + address + ":" + sitePort + "\r\n\r\n");
+                        Assert(ReadHeader(stream).Contains(" 200 "), "Synthetic site did not establish a direct tunnel.");
+                        Write(stream, "echo");
+                        Assert(ReadExact(stream, 4) == "echo", "Synthetic address did not reach the direct website.");
+                    }
+                    Assert(echo.Wait(5000), "The direct outbound did not reach the fixture website.");
+                }
+                using (var client = Local(mixedPort))
+                {
+                    var stream = client.GetStream();
+                    Write(stream, "CONNECT other-example.test:" + sitePort + " HTTP/1.1\r\nHost: other-example.test:" + sitePort + "\r\n\r\ncheck");
+                    // The mixed inbound may send a response before closing a blocked CONNECT.
+                    var buffer = new byte[256];
+                    try { while (stream.Read(buffer, 0, buffer.Length) > 0) { } }
+                    catch (IOException error)
+                    {
+                        var socket = error.InnerException as SocketException;
+                        if (socket == null || socket.SocketErrorCode != SocketError.ConnectionReset) throw;
+                    }
+                }
+                Assert(!website.Pending(), "A second connection unexpectedly reached the direct website.");
+            }
+        }
+        finally { website.Stop(); }
+        Console.WriteLine("PASS sing-box DNS isolation and direct routing for .ru and custom exclusions");
+    }
+
+    private static string DnsFixtureAddress(int port, string name)
+    {
+        var packet = new List<byte> { 5, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
+        foreach (string label in name.Split('.'))
+        {
+            packet.Add((byte)label.Length);
+            packet.AddRange(Encoding.ASCII.GetBytes(label));
+        }
+        packet.AddRange(new byte[] { 0, 0, 1, 0, 1 });
+        using (var client = new UdpClient())
+        {
+            client.Client.ReceiveTimeout = 5000;
+            client.Connect(IPAddress.Loopback, port);
+            client.Send(packet.ToArray(), packet.Count);
+            var sender = new IPEndPoint(IPAddress.Any, 0);
+            byte[] answer = client.Receive(ref sender);
+            Assert(answer.Length >= 16 && answer[0] == 5 && answer[1] == 2 && answer[7] == 1, "The DNS fixture returned no address.");
+            return new IPAddress(answer.Skip(answer.Length - 4).ToArray()).ToString();
+        }
+    }
+
+    private static void CheckNestedSocks(BrowserSession job, NetworkCredential creds, CancellationToken token)
+    {
+        int outer = RandomPort(), inner = RandomPort(), local = RandomPort();
+        string json = "{\"log\":{\"disabled\":true},\"inbounds\":[{\"type\":\"mixed\",\"listen\":\"127.0.0.1\",\"listen_port\":";
+        string tail = "}],\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}]}";
+        string outerProfile = json + outer + tail;
+        string innerProfile = json + inner + ",\"users\":[{\"username\":\"fixture\",\"password\":\"" + creds.Password + "\"}]" + tail;
+        string sgProfile = SystemTunnel.Config(creds, outer, local, null)
+            .Replace(HttpRelay.UpstreamAddress, "127.0.0.1").Replace("\"server_port\":" + SystemTunnel.SocksPort, "\"server_port\":" + inner);
+        using (var p1 = SystemTunnel.Launch(job, SystemTunnel.EnginePath, "run", outerProfile, token))
+        using (var p2 = SystemTunnel.Launch(job, SystemTunnel.EnginePath, "run", innerProfile, token))
+        using (var p3 = SystemTunnel.Launch(job, SystemTunnel.EnginePath, "run", sgProfile, token))
+        {
+            Assert(WaitFor(() => !Refuses(local), 3500), "Nested SOCKS fixture did not bind.");
+            var service = Listen();
+            try
+            {
+                Task echo = Task.Run(() => { using (var conn = Accept(service)) Write(conn.GetStream(), ReadExact(conn.GetStream(), 5)); });
+                using (var client = Local(local))
+                {
+                    var stream = client.GetStream();
+                    SocksCommand(stream, 1, Endpoint(service).Port);
+                    Write(stream, "hello");
+                    Assert(ReadExact(stream, 5) == "hello", "Nested SOCKS TCP data was lost.");
+                }
+                Assert(echo.Wait(5000), "TCP fixture stopped without an echo.");
+            }
+            finally { service.Stop(); }
+
+            using (var responder = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+            using (var socket = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+            using (var control = Local(local))
+            {
+                responder.Client.ReceiveTimeout = socket.Client.ReceiveTimeout = 4500;
+                var echo = Task.Run(() =>
+                {
+                    var remote = new IPEndPoint(IPAddress.Any, 0);
+                    byte[] payload = responder.Receive(ref remote);
+                    responder.Send(payload, payload.Length, remote);
+                });
+                int relay = SocksCommand(control.GetStream(), 3, ((IPEndPoint)socket.Client.LocalEndPoint).Port);
+                int udpTarget = ((IPEndPoint)responder.Client.LocalEndPoint).Port;
+                var payloadOut = new byte[] { 0, 0, 0, 1, 127, 0, 0, 1, (byte)(udpTarget >> 8), (byte)udpTarget, 34, 17 };
+                socket.Connect(IPAddress.Loopback, relay);
+                socket.Send(payloadOut, payloadOut.Length);
+                var sender = new IPEndPoint(IPAddress.Any, 0);
+                Assert(socket.Receive(ref sender).SequenceEqual(payloadOut), "Nested SOCKS UDP data was lost.");
+                Assert(echo.Wait(5000), "UDP fixture stopped without an echo.");
+            }
+        }
+        Console.WriteLine("PASS two SOCKS5 hops carried TCP and UDP with IPRoyal-equivalent authentication");
+    }
+
+    private static int RandomPort()
+    {
+        var listener = Listen();
+        try { return Endpoint(listener).Port; }
+        finally { listener.Stop(); }
+    }
+
+    private static int SocksCommand(Stream stream, byte command, int port)
+    {
+        byte[] hello = { 5, 1, 0 };
+        stream.Write(hello, 0, hello.Length);
+        Assert(stream.ReadByte() == 5 && stream.ReadByte() == 0, "SOCKS method negotiation failed.");
+        byte[] request = { 5, command, 0, 1, 127, 0, 0, 1, (byte)(port >> 8), (byte)port };
+        stream.Write(request, 0, request.Length);
+        Assert(stream.ReadByte() == 5 && stream.ReadByte() == 0 && stream.ReadByte() == 0 && stream.ReadByte() == 1, "SOCKS command failed.");
+        ReadExact(stream, 4);
+        int high = stream.ReadByte(), low = stream.ReadByte();
+        return high * 256 + low;
+    }
+
+    private static void CheckVault()
+    {
+        string key = Credentials.Target + "/Test/" + Guid.NewGuid().ToString("N");
+        string secret = Guid.NewGuid().ToString("N");
+        try
+        {
+            Assert(Credentials.Read(key) == null, "The test credential should start absent.");
+            Credentials.Save("sg-test-user", secret, key, Credentials.Profile);
+            ProxyProfile profile;
+            var saved = Credentials.Read(key, out profile);
+            Assert(profile != null && profile.Format() == "203.0.113.10|3128|1080", "The proxy profile was not stored with the credential.");
+            Assert(saved != null && saved.UserName == "sg-test-user" && saved.Password == secret, "Credential Manager round-trip failed.");
+        }
+        finally { Credentials.Delete(key); }
+        Assert(Credentials.Read(key) == null, "The test credential should be removed.");
+        Console.WriteLine("PASS Windows Credential Manager read/write/delete");
+    }
+
+    private static void CheckRelay()
+    {
+        var mock = Listen();
+        var occupied = Listen();
+        var credential = new NetworkCredential("sg-test-user", Guid.NewGuid().ToString("N"));
+        int port;
+        try
+        {
+            using (var relay = new HttpRelay(credential, Endpoint(mock), Endpoint(occupied).Port))
+            {
+                port = relay.Port;
+                Assert(port != Endpoint(occupied).Port, "Occupied port was not skipped.");
+                var server = Task.Run(() =>
+                {
+                    using (var incoming = Accept(mock))
+                    {
+                        NetworkStream stream = incoming.GetStream();
+                        string header = ReadHeader(stream);
+                        Assert(header.StartsWith("CONNECT example.test:443 HTTP/1.1\r\n"), "CONNECT target was lost.");
+                        CheckAuthorization(header, credential);
+                        Write(stream, "HTTP/1.1 200 Connected\r\n\r\nworld");
+                        Assert(ReadExact(stream, 5) == "hello", "CONNECT request bytes were lost.");
+                    }
+                    using (var incoming = Accept(mock))
+                    {
+                        NetworkStream stream = incoming.GetStream();
+                        string header = ReadHeader(stream);
+                        Assert(header.StartsWith("POST http://example.test/path HTTP/1.1\r\n"), "Absolute HTTP target was lost.");
+                        CheckAuthorization(header, credential);
+                        Assert(!header.Contains("client-provided"), "The local client overrode provider authentication.");
+                        Assert(ReadExact(stream, 5) == "world", "HTTP request body was lost.");
+                        Write(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+                    }
+                });
+                using (var client = Local(port))
+                {
+                    var stream = client.GetStream();
+                    Write(stream, "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\nhello");
+                    Assert(ReadHeader(stream).Contains(" 200 "), "The client did not receive a successful CONNECT.");
+                    Assert(ReadExact(stream, 5) == "world", "CONNECT response bytes were lost.");
+                }
+                using (var client = Local(port))
+                {
+                    var stream = client.GetStream();
+                    Write(stream, "POST http://example.test/path HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n" +
+                        "Proxy-Authorization: client-provided\r\n\r\nworld");
+                    Assert(ReadHeader(stream).Contains(" 200 ") && ReadExact(stream, 2) == "OK", "HTTP response failed.");
+                }
+                Assert(server.Wait(8000), "Mock upstream did not complete.");
+                using (var client = Local(port))
+                {
+                    Write(client.GetStream(), "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                    Assert(ReadHeader(client.GetStream()).Contains(" 400 "), "Origin-form request was accepted.");
+                }
+                using (var client = Local(port))
+                {
+                    relay.Dispose();
+                    Assert(Closed(client), "Existing connection survived shutdown.");
+                }
+            }
+            Assert(WaitFor(() => Refuses(port), 3500), "Local proxy listener survived shutdown.");
+            using (var local = Local(Endpoint(occupied).Port))
+                Assert(occupied.Pending(), "The unrelated listener was changed.");
+        }
+        finally { occupied.Stop(); mock.Stop(); }
+        Console.WriteLine("PASS loopback port collision, HTTP forwarding, CONNECT, isolated shutdown");
+    }
+
+    private static void CheckFailure()
+    {
+        var mock = Listen();
+        var address = Endpoint(mock);
+        using (var relay = new HttpRelay(new NetworkCredential("test", Guid.NewGuid().ToString("N")), address, 0))
+        {
+            try
+            {
+                var server = Task.Run(() =>
+                {
+                    using (var incoming = Accept(mock))
+                    {
+                        ReadHeader(incoming.GetStream());
+                        Write(incoming.GetStream(), "HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\n\r\n");
+                    }
+                });
+                Assert(ExpectFailure(relay).Contains("407"), "Wrong-password message missing.");
+                Assert(server.Wait(5000), "Authentication test server did not complete.");
+            }
+            finally { mock.Stop(); }
+            Assert(ExpectFailure(relay).Contains("недоступен"), "Unavailable proxy message missing.");
+        }
+        Console.WriteLine("PASS wrong-password and unavailable-proxy messages");
+    }
+
+    private static void CheckProviderRejection()
+    {
+        using (var relay = new HttpRelay(new NetworkCredential("sgvpn-unconfigured", Guid.NewGuid().ToString("N"))))
+        {
+            Assert(ExpectFailure(relay).Contains("407"), "Live IPRoyal did not return 407 for deliberately invalid credentials.");
+        }
+        Console.WriteLine("PASS live IPRoyal wrong-password response 407");
+    }
+
+    private static void CheckSavedAccount()
+    {
+        NetworkCredential credential = Credentials.Read();
+        Assert(credential != null, "The user has not entered IPRoyal credentials in Windows Credential Manager.");
+        ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+        using (var relay = new HttpRelay(credential))
+        {
+            var result = relay.CheckExit(CancellationToken.None).GetAwaiter().GetResult();
+            Console.WriteLine("IP " + result.Address + " / country " + (result.Country ?? "unavailable"));
+            Assert(result.Address == HttpRelay.UpstreamAddress && result.Country == "SG", "The proxy exit did not match the requested IP and country.");
+        }
+    }
+
+    private static string ExpectFailure(HttpRelay relay)
+    {
+        try { relay.CheckAuthentication(CancellationToken.None).GetAwaiter().GetResult(); }
+        catch (ProxyFailure error) { return error.Message; }
+        throw new InvalidOperationException("The proxy check unexpectedly succeeded.");
+    }
+
+    private static void CheckCrash()
+    {
+        string testFile = Path.Combine(Path.GetTempPath(), "SGVpn-Test-" + Guid.NewGuid().ToString("N") + ".txt");
+        using (var process = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, "--crash-host \"" + testFile + "\"")
+            { UseShellExecute = false, CreateNoWindow = true }))
+        {
+            try
+            {
+                Assert(WaitFor(() => File.Exists(testFile) && new FileInfo(testFile).Length > 0, 10000), "Crash-test host did not start a relay and a job.");
+                var details = File.ReadAllText(testFile).Split(' ');
+                int port = Int32.Parse(details[0]);
+                int childId = Int32.Parse(details[1]);
+                using (var child = Process.GetProcessById(childId))
+                using (var socket = Local(port))
+                {
+                    process.Kill();
+                    Assert(process.WaitForExit(5000), "Crash-test host did not exit.");
+                    Assert(child.WaitForExit(5000), "The job process survived the host crash.");
+                    Assert(Closed(socket) && WaitFor(() => Refuses(port), 3500), "The loopback proxy survived the host crash.");
+                }
+            }
+            finally
+            {
+                if (!process.HasExited) process.Kill();
+                File.Delete(testFile);
+            }
+        }
+        Console.WriteLine("PASS forced termination releases loopback and stops the process job");
+    }
+
+    private static void RunCrashHost(string path)
+    {
+        using (var relay = new HttpRelay(new NetworkCredential("test", Guid.NewGuid().ToString("N"))))
+        using (var browser = new BrowserSession())
+        {
+            var known = Process.GetProcessesByName("SGVpnChecks").Select(p => p.Id).ToArray();
+            string executable = Assembly.GetExecutingAssembly().Location;
+            browser.Start(executable, new StringBuilder("\"" + executable + "\" --hold"));
+            int child = Process.GetProcessesByName("SGVpnChecks").First(p => !known.Contains(p.Id)).Id;
+            File.WriteAllText(path, relay.Port + " " + child);
+            Thread.Sleep(60000);
+        }
+    }
+
+    private static void CheckUi()
+    {
+        Application.EnableVisualStyles();
+        using (var window = new SgWindow())
+        using (var system = new SgWindow(true))
+        using (var credentials = new CredentialDialog())
+        using (var sites = new SiteExclusionsDialog(() => new[] { "sample.test", "198.51.100.9" }))
+        {
+            CheckBounds(window);
+            CheckBounds(system);
+            CheckBounds(credentials);
+            CheckBounds(sites);
+            Assert(window.Controls.OfType<Button>().Any(control => control.Text == "Исключения для сайтов") &&
+                sites.Controls.OfType<TextBox>().Any(control => control.Multiline), "Site exclusions are not editable in the UI.");
+            var editor = sites.Controls.OfType<TextBox>().Single();
+            var import = sites.Controls.OfType<Button>().Single(control => control.Text == "Импорт из Amnezia");
+            editor.Lines = new[] { "local.test", "sample.test" };
+            var click = typeof(Control).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic);
+            click.Invoke(import, new object[] { EventArgs.Empty });
+            click.Invoke(import, new object[] { EventArgs.Empty });
+            Assert(editor.Lines.SequenceEqual(new[] { "local.test", "sample.test", "198.51.100.9/32" }) &&
+                sites.DialogResult == DialogResult.None, "Import lost changes, duplicated an entry, or saved the dialog.");
+            Assert(sites.Controls.OfType<Button>().Where(button => button != import).All(button =>
+                !button.Bounds.IntersectsWith(import.Bounds)) &&
+                TextRenderer.MeasureText(import.Text, import.Font).Width + 16 <= import.Width, "The import button does not fit.");
+            Assert(window.Text == "SG VPN" && window.AcceptButton != null, "Missing main form title or default action.");
+            var mode = window.Controls.OfType<ComboBox>().Single(control => control.AccessibleName == "Режим подключения");
+            Assert(mode.SelectedItem as string == "Все приложения через Amnezia", "A normal launch did not select the Amnezia mode.");
+            var recovery = window.Controls.OfType<Panel>().SelectMany(panel => panel.Controls.OfType<Button>())
+                .Single(button => button.Text == "Снять блокировку");
+            var sidebar = recovery.Parent;
+            // Check the button's visibility independently of the form being hidden in the test.
+            window.Controls.Remove(sidebar);
+            try
+            {
+                Assert(recovery.Visible && recovery.Enabled, "Network recovery is unavailable in the idle Amnezia mode.");
+                mode.SelectedIndex = 0;
+                Assert(recovery.Visible && recovery.Enabled, "The HTTP mode hid or disabled network recovery.");
+            }
+            finally { window.Controls.Add(sidebar); }
+            Assert(system.Controls.OfType<ComboBox>().Any(control =>
+                control.SelectedItem as string == "Все приложения через Amnezia"), "Elevated handoff did not select the system mode.");
+            Assert(credentials.Controls.OfType<TextBox>().Count() == 5 &&
+                credentials.Controls.OfType<TextBox>().Any(control => control.UseSystemPasswordChar), "Password field is not masked.");
+        }
+        Console.WriteLine("PASS WinForms controls, bounds and masked first-run password");
+    }
+
+    private static void CheckTrayLifecycle()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var windowType = typeof(SgWindow);
+        var relayField = windowType.GetField("relay", instance);
+        using (var window = new SgWindow())
+        using (var relay = new HttpRelay(new NetworkCredential("fixture", "fixture")))
+        {
+            relayField.SetValue(window, relay);
+            Assert(window.Handle != IntPtr.Zero, "Could not create the test window handle.");
+            window.Close();
+            var tray = (NotifyIcon)windowType.GetField("trayIcon", instance).GetValue(window);
+            Assert(!window.IsDisposed && !window.Visible && tray.Visible, "Window close did not hide SG VPN in the tray.");
+            Assert(!Refuses(relay.Port), "Window close interrupted the running connection.");
+            var trayExit = tray.ContextMenuStrip.Items.OfType<ToolStripMenuItem>().Single(item => item.Text == "Закрыть");
+            trayExit.PerformClick();
+            Assert(window.IsDisposed && Refuses(relay.Port), "Tray exit did not stop the connection and close the app.");
+        }
+
+        using (var window = new SgWindow())
+        using (var relay = new HttpRelay(new NetworkCredential("fixture", "fixture")))
+        using (var pending = new CancellationTokenSource())
+        {
+            relayField.SetValue(window, relay);
+            windowType.GetField("pending", instance).SetValue(window, pending);
+            var buttons = window.Controls.OfType<Panel>().SelectMany(panel => panel.Controls.OfType<Button>()).ToArray();
+            var close = buttons.Single(button => button.Text == "Закрыть");
+            var recovery = buttons.Single(button => button.Text == "Снять блокировку");
+            Assert(close.Enabled && !close.Bounds.IntersectsWith(recovery.Bounds), "The close button cannot be used as a separate action.");
+            Assert(window.Handle != IntPtr.Zero, "Could not create the test window handle.");
+            typeof(Control).GetMethod("OnClick", instance).Invoke(close, new object[] { EventArgs.Empty });
+            Assert(!window.IsDisposed && pending.IsCancellationRequested && Refuses(relay.Port),
+                "Explicit exit did not request cancellation and wait for pending cleanup.");
+            windowType.GetMethod("FinishOperation", instance).Invoke(window, new object[] { pending });
+            Assert(window.IsDisposed, "The app stayed open after pending cleanup finished.");
+        }
+        Console.WriteLine("PASS tray close keeps the connection, explicit exit stops it and waits for pending cleanup");
+    }
+
+    private static void CheckBounds(Control parent)
+    {
+        foreach (Control child in parent.Controls)
+        {
+            Assert(parent.ClientRectangle.Contains(child.Bounds), "Control fell outside the form: " + child.Text);
+            CheckBounds(child);
+        }
+    }
+
+    private static TcpListener Listen()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.ExclusiveAddressUse = true;
+        listener.Start();
+        return listener;
+    }
+
+    private static IPEndPoint Endpoint(TcpListener listener) { return (IPEndPoint)listener.LocalEndpoint; }
+
+    private static TcpClient Local(int port)
+    {
+        var client = new TcpClient(IPAddress.Loopback.ToString(), port);
+        ApplyTimeout(client);
+        return client;
+    }
+
+    private static TcpClient Accept(TcpListener listener)
+    {
+        Assert(WaitFor(listener.Pending, 5000), "Mock upstream timed out waiting for the relay.");
+        var client = listener.AcceptTcpClient();
+        ApplyTimeout(client);
+        return client;
+    }
+
+    private static void ApplyTimeout(TcpClient client) { client.ReceiveTimeout = client.SendTimeout = 4500; }
+
+    private static bool Closed(TcpClient client)
+    {
+        try { return client.GetStream().ReadByte() == -1; }
+        catch (IOException error)
+        {
+            var socketError = error.InnerException as SocketException;
+            return socketError != null && socketError.SocketErrorCode == SocketError.ConnectionReset;
+        }
+    }
+
+    private static bool Refuses(int port)
+    {
+        try { using (Local(port)) return false; }
+        catch (SocketException error) { return error.SocketErrorCode == SocketError.ConnectionRefused; }
+    }
+
+    private static string ReadHeader(Stream stream)
+    {
+        var header = new StringBuilder();
+        while (header.Length < 16384)
+        {
+            int next = stream.ReadByte();
+            Assert(next >= 0, "Unexpected EOF reading header.");
+            header.Append((char)next);
+            int size = header.Length;
+            if (size >= 4 && header[size - 4] == '\r' && header[size - 3] == '\n' &&
+                header[size - 2] == '\r' && header[size - 1] == '\n') return header.ToString();
+        }
+        throw new IOException("Mock HTTP header limit exceeded.");
+    }
+
+    private static string ReadExact(Stream stream, int length)
+    {
+        var result = new StringBuilder(length);
+        for (int i = 0; i < length; i++)
+        {
+            int next = stream.ReadByte();
+            Assert(next >= 0, "Unexpected EOF reading payload.");
+            result.Append((char)next);
+        }
+        return result.ToString();
+    }
+
+    private static void Write(Stream output, string value)
+    {
+        byte[] bytes = Encoding.ASCII.GetBytes(value);
+        output.Write(bytes, 0, bytes.Length);
+    }
+
+    private static void CheckAuthorization(string header, NetworkCredential credential)
+    {
+        string expected = "Proxy-Authorization: Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(credential.UserName + ":" + credential.Password));
+        Assert(header.Split(new[] { "\r\n" }, StringSplitOptions.None).Count(line => line == expected) == 1, "Provider Basic authentication missing.");
+    }
+
+    private static bool WaitFor(Func<bool> condition, int milliseconds)
+    {
+        var timer = Stopwatch.StartNew();
+        do
+        {
+            if (condition()) return true;
+            Thread.Sleep(40);
+        } while (timer.ElapsedMilliseconds < milliseconds);
+        return false;
+    }
+
+    private static void Assert(bool ok, string message)
+    {
+        if (!ok) throw new InvalidOperationException(message);
+    }
+}

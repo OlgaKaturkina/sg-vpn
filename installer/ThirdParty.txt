@@ -1,0 +1,10 @@
+﻿SGVpnTun.exe is the sing-box tunnel engine by SagerNet, licensed under GPL-3.0-or-later. See LICENSE in this directory.
+
+Engine version: 1.14.4 (windows/amd64)
+Upstream revision: c005f35300ce76427dc285481ec5695f5b179cd2
+Release and corresponding source archive:
+https://github.com/SagerNet/sing-box/releases/tag/v1.14.4
+https://github.com/SagerNet/sing-box/archive/refs/tags/v1.14.4.tar.gz
+
+GNU General Public License version 3:
+https://www.gnu.org/licenses/gpl-3.0.txt

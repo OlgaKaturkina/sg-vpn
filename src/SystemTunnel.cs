@@ -1,0 +1,538 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+internal sealed class SystemTunnel : IDisposable
+{
+    internal const string EngineHash = "8F30682EE198855440D2A7FE070D5D3653793B2D01BB8C85EEA88F93BBE7C8B9";
+    internal static int SocksPort { get { return Credentials.Profile.SocksPort; } }
+    internal const string CheckAddress = "1.1.1.1";
+    private readonly TunRoutes routes = new TunRoutes();
+    private readonly BrowserSession job = new BrowserSession();
+    private Process engine;
+    private TunSessionGuard guard;
+    internal int AmneziaPort { get; private set; }
+    internal bool Running { get { return engine != null && !engine.HasExited; } }
+    internal int? EngineExitCode { get { return engine != null && engine.HasExited ? (int?)engine.ExitCode : null; } }
+
+    internal static bool IsAdministrator()
+    {
+        using (var identity = WindowsIdentity.GetCurrent())
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    internal static string EnginePath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "engine", "SGVpnTun.exe"); } }
+    private static string AmneziaServicePath { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+        "AmneziaVPN", "AmneziaVPN-service.exe"); } }
+
+    internal static bool VerifyEngine(string path)
+    {
+        if (!File.Exists(path)) return false;
+        using (var stream = File.OpenRead(path))
+        using (var sha = SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "") == EngineHash;
+    }
+
+    internal static SystemTunnel Start(NetworkCredential credentials, CancellationToken token, string[] excludedSites, ConnectionLog log)
+    {
+        log.Step("Права администратора и компонент SGVpnTun");
+        if (!IsAdministrator()) throw new ProxyFailure("Для системного режима нужны права администратора Windows.");
+        if (!VerifyEngine(EnginePath)) throw new ProxyFailure("Компонент SGVpnTun.exe отсутствует или не прошёл проверку.");
+        TunRoutes.CheckLayout();
+        TunSessionGuard.CheckLayout();
+        log.Step("Проверка исходного маршрута Windows");
+        EnsureNoCompetingDefault(true);
+        var session = new SystemTunnel();
+        try
+        {
+            log.Step("Запуск локального прокси Amnezia");
+            session.AmneziaPort = AmneziaProxy.Ensure(token);
+            log.Record("Amnezia сообщает локальный порт " + session.AmneziaPort + ".");
+            log.Step("Ожидание освобождения маршрута Windows");
+            WaitForDefaultRoute(token);
+            log.Step("Проверка владельца локального прокси Amnezia");
+            var service = Owner(session.AmneziaPort);
+            token.ThrowIfCancellationRequested();
+            log.Step("Подготовка адаптера TUN и исключений");
+            var directNetwork = InternetInterface("1.1.1.1");
+            if (directNetwork == null)
+                throw new ProxyFailure("Windows не определила сетевой адаптер для исключений сайтов.");
+            int mixedPort = FreePort();
+            string adapterName = "SG VPN TUN " + Guid.NewGuid().ToString("N").Substring(0, 8);
+            session.engine = Launch(session.job, EnginePath, "run",
+                Config(credentials, session.AmneziaPort, mixedPort, adapterName, excludedSites,
+                    directNetwork.Name, SiteExclusions.CachePath), token);
+            session.WaitFor(mixedPort, adapterName, token);
+            log.Step("Проверка TCP и внешнего IP через Amnezia и IPRoyal");
+            ConfirmExit(CheckExit("http://127.0.0.1:" + mixedPort, token).GetAwaiter().GetResult());
+            log.Step("Проверка UDP через локальный прокси Amnezia");
+            IPAddress[] peers = ConfirmAmneziaUdp(mixedPort, service, token);
+            log.Step("Настройка сетевого адаптера SG VPN");
+            var adapter = FindAdapter(adapterName);
+            if (adapter == null) throw new ProxyFailure("Адаптер SG VPN исчез до установки маршрутов.");
+            var properties = adapter.GetIPProperties();
+            int i4 = properties.GetIPv4Properties().Index, i6 = properties.GetIPv6Properties().Index;
+            token.ThrowIfCancellationRequested();
+            SetTunMetric(adapterName, i4, i6, token);
+            var directProperties = directNetwork.GetIPProperties();
+            int direct4 = directProperties.GetIPv4Properties().Index;
+            int direct6 = !directNetwork.Supports(NetworkInterfaceComponent.IPv6) ? 0 :
+                directProperties.GetIPv6Properties().Index;
+            log.Step("Включение Kill Switch");
+            session.guard = new TunSessionGuard(i4, i6, AmneziaServicePath, EnginePath, session.AmneziaPort, peers, direct4, direct6);
+            log.Step("Установка маршрутов Windows");
+            session.routes.Install(i4, i6, peers);
+            log.Step("Проверка системного выхода TCP через Сингапур");
+            ConfirmExit(CheckExit(null, token).GetAwaiter().GetResult());
+            log.Step("Проверка системного выхода UDP через Сингапур");
+            ConfirmRoutedUdp(token);
+            token.ThrowIfCancellationRequested();
+            return session;
+        }
+        catch
+        {
+            session.Dispose();
+            log.Record("Незавершённое подключение очищено, Kill Switch SG VPN выключен.");
+            throw;
+        }
+    }
+
+    private static void SetTunMetric(string adapterName, int index4, int index6, CancellationToken token)
+    {
+        string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        var executable = Path.Combine(system, @"WindowsPowerShell\v1.0\powershell.exe");
+        string command = "$ErrorActionPreference='Stop'; foreach ($pair in @(@('IPv4'," + index4 + "),@('IPv6'," + index6 + "))) { " +
+            "$item=Get-NetIPInterface -InterfaceIndex $pair[1] -AddressFamily $pair[0] -PolicyStore ActiveStore; " +
+            "if ($item.InterfaceAlias -ne '" + adapterName + "') { exit 1 }; " +
+            "Set-NetIPInterface -InterfaceIndex $pair[1] -AddressFamily $pair[0] -PolicyStore ActiveStore -AutomaticMetric Disabled -InterfaceMetric 3 }";
+        var start = new ProcessStartInfo(executable, "-NoProfile -NonInteractive -Command \"" + command + "\"") {
+            UseShellExecute = false, CreateNoWindow = true
+        };
+        using (var process = Process.Start(start))
+        {
+            var time = Stopwatch.StartNew();
+            try
+            {
+                while (!process.WaitForExit(200))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (time.Elapsed.TotalSeconds > 12) throw new ProxyFailure("Windows не ответила на настройку адаптера SG VPN.");
+                }
+                if (process.ExitCode != 0) throw new ProxyFailure("Не удалось настроить приоритет адаптера SG VPN.");
+            }
+            finally { if (!process.HasExited) process.Kill(); }
+        }
+    }
+
+    internal static string Config(NetworkCredential credential, int amneziaPort, int checkPort, string adapter,
+        string[] excludedSites = null, string directInterface = null, string siteCache = null)
+    {
+        var inbounds = new List<object>();
+        if (checkPort != 0)
+            inbounds.Add(new { type = "mixed", tag = "sg-probe", listen = "127.0.0.1", listen_port = checkPort });
+        if (adapter != null)
+            inbounds.Add(new
+            {
+                type = "tun", tag = "sg-system", interface_name = adapter,
+                address = new[] { TunRoutes.Address4 + "/30", TunRoutes.Address6 + "/126" },
+                dns_mode = "native", dns_address = new[] { TunRoutes.Gateway4, TunRoutes.Gateway6 },
+                auto_route = false, strict_route = false, mtu = 1380, stack = "gvisor"
+            });
+        var dnsServers = new List<object> { new { type = "https", tag = "sg-dns", server = "1.1.1.1", detour = "sg" } };
+        var dnsRules = new List<object>();
+        var routeRules = new List<object> { new { inbound = "sg-system", port = 53,
+            ip_cidr = new[] { TunRoutes.Gateway4 + "/32", TunRoutes.Gateway6 + "/128" }, action = "hijack-dns" } };
+        var outbounds = new List<object>
+        {
+            new { type = "socks", tag = "sg", version = "5", server = HttpRelay.UpstreamAddress, server_port = SocksPort,
+                username = credential.UserName, password = credential.Password, detour = "amnezia" },
+            new { type = "socks", tag = "amnezia", version = "5", server = "127.0.0.1", server_port = amneziaPort }
+        };
+        if (siteCache != null || directInterface != null)
+        {
+            // Keep IPs distinct even when two sites share the same public server.
+            dnsServers.Add(new { type = "fakeip", tag = "sg-site-address", inet4_range = "198.19.0.0/16", inet6_range = "2001:2:5347::/64" });
+        }
+        if (directInterface != null)
+        {
+            string[] domains = excludedSites.Where(entry => !SiteExclusions.IsAddressRange(entry)).ToArray();
+            string[] addresses = excludedSites.Where(SiteExclusions.IsAddressRange).ToArray();
+            string[] suffixes = new[] { SiteExclusions.DirectDomainSuffix }.Concat(
+                domains.Select(domain => "." + domain)).ToArray();
+            string[] siteInbounds = { "sg-system", "sg-probe" };
+            dnsRules.Add(new { domain = HttpRelay.CheckHost, action = "route", server = "sg-dns" });
+            dnsRules.Add(new { domain = domains, domain_suffix = suffixes, query_type = new[] { "A", "AAAA" },
+                action = "route", server = "sg-site-address", rewrite_ttl = 5 });
+            routeRules.Add(new { inbound = siteInbounds, domain = HttpRelay.CheckHost, action = "route", outbound = "sg" });
+            routeRules.Add(new { inbound = siteInbounds, domain = domains, domain_suffix = suffixes, port = SiteExclusions.WebPorts,
+                action = "route", outbound = "sg-direct" });
+            if (addresses.Length != 0)
+            {
+                routeRules.Add(new { inbound = siteInbounds, ip_cidr = new[] { CheckAddress + "/32" },
+                    action = "route", outbound = "sg" });
+                routeRules.Add(new { inbound = siteInbounds, ip_cidr = addresses, port = SiteExclusions.WebPorts,
+                    action = "route", outbound = "sg-direct" });
+            }
+            outbounds.Add(new { type = "direct", tag = "sg-direct", bind_interface = directInterface,
+                domain_resolver = new { server = "sg-dns", strategy = "prefer_ipv4" } });
+        }
+        var config = new Dictionary<string, object> {
+            { "log", new { disabled = true } }, { "inbounds", inbounds },
+            { "dns", new { servers = dnsServers, rules = dnsRules, final = "sg-dns" } },
+            { "route", new { rules = routeRules, final = "sg" } }, { "outbounds", outbounds }
+        };
+        if (siteCache != null) config.Add("experimental", new { cache_file = new { enabled = true, path = siteCache, store_fakeip = true } });
+        return new JavaScriptSerializer().Serialize(config);
+    }
+
+    internal static Process Launch(BrowserSession job, string executable, string command, string config, CancellationToken token)
+    {
+        string name = "SGVpn-config-" + Guid.NewGuid().ToString("N");
+        var security = new PipeSecurity();
+        using (var identity = WindowsIdentity.GetCurrent())
+            security.AddAccessRule(new PipeAccessRule(identity.User, PipeAccessRights.FullControl, AccessControlType.Allow));
+        using (var pipe = new NamedPipeServerStream(name, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, security))
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+        using (timeout.Token.Register(pipe.Dispose))
+        {
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            var process = Process.GetProcessById(job.Start(executable,
+                new StringBuilder("\"" + executable + "\" " + command + " -c \"\\\\.\\pipe\\" + name + "\""), true));
+            byte[] bytes = Encoding.UTF8.GetBytes(config);
+            try
+            {
+                if (process.Handle == IntPtr.Zero) throw new IOException("SGVpnTun did not start.");
+                pipe.WaitForConnectionAsync(timeout.Token).GetAwaiter().GetResult();
+                pipe.WriteAsync(bytes, 0, bytes.Length, timeout.Token).GetAwaiter().GetResult();
+                pipe.WaitForPipeDrain();
+                return process;
+            }
+            catch
+            {
+                process.Dispose();
+                throw;
+            }
+            finally { Array.Clear(bytes, 0, bytes.Length); }
+        }
+    }
+
+    private static void WaitForDefaultRoute(CancellationToken token)
+    {
+        var clock = Stopwatch.StartNew();
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            try { EnsureNoCompetingDefault(false); return; }
+            catch (ProxyFailure)
+            {
+                if (clock.Elapsed.TotalSeconds >= 8) throw;
+            }
+            token.WaitHandle.WaitOne(250);
+        }
+    }
+
+    private static void EnsureNoCompetingDefault(bool allowAmnezia)
+    {
+        foreach (string address in new[] { "1.1.1.1", "208.67.222.222" })
+        {
+            var network = InternetInterface(address);
+            if (network != null && String.Equals(network.Name, "AmneziaVPN", StringComparison.OrdinalIgnoreCase))
+            {
+                if (allowAmnezia) continue;
+                throw new ProxyFailure("Системный VPN Amnezia удерживает маршрут по умолчанию. Отключите VPN в Amnezia и повторите подключение SG VPN.");
+            }
+            if (network != null && (network.NetworkInterfaceType == NetworkInterfaceType.Tunnel ||
+                network.NetworkInterfaceType == NetworkInterfaceType.Ppp || network.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                network.Name.IndexOf("VPN", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                network.Description.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0))
+                throw new ProxyFailure("Системный VPN всё ещё держит маршрут по умолчанию. SG VPN остановил запуск.");
+        }
+    }
+
+    private static NetworkInterface InternetInterface(string address)
+    {
+        uint index;
+        if (GetBestInterface(BitConverter.ToUInt32(IPAddress.Parse(address).GetAddressBytes(), 0), out index) != 0)
+            throw new ProxyFailure("У Windows нет маршрута к интернету.");
+        return NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n => n.Supports(NetworkInterfaceComponent.IPv4) &&
+            n.GetIPProperties().GetIPv4Properties().Index == index);
+    }
+
+    private void WaitFor(int port, string adapter, CancellationToken token)
+    {
+        var deadline = Stopwatch.StartNew();
+        while (deadline.Elapsed < TimeSpan.FromSeconds(9))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!Running) break;
+            if (FindAdapter(adapter) != null && TcpRows(false).Any(row => row.State == 2 && row.Pid == engine.Id && row.Port == port))
+                return;
+            token.WaitHandle.WaitOne(150);
+        }
+        int? exitCode = EngineExitCode;
+        if (exitCode.HasValue)
+            throw new ProxyFailure("Компонент SGVpnTun завершился с кодом " + exitCode.Value + " при запуске адаптера.");
+        throw new ProxyFailure("Системный адаптер SG VPN не запустился. Проверьте права и доступность Wintun.");
+    }
+
+    private static NetworkInterface FindAdapter(string name)
+    {
+        return NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n => n.Name == name &&
+            n.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString() == TunRoutes.Address4) &&
+            n.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString() == TunRoutes.Address6));
+    }
+
+    internal static async Task<ExitInfo> CheckExit(string proxy, CancellationToken token)
+    {
+        var request = (HttpWebRequest)WebRequest.Create("https://" + CheckAddress + "/cdn-cgi/trace?sg=" + Guid.NewGuid().ToString("N"));
+        request.Proxy = proxy == null ? null : new WebProxy(proxy);
+        request.AllowAutoRedirect = request.KeepAlive = false;
+        using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+        using (timeout.Token.Register(request.Abort))
+        {
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                using (var response = await request.GetResponseAsync().ConfigureAwait(false))
+                using (var reader = new StreamReader(response.GetResponseStream()))
+                {
+                    string ip = null, country = null;
+                    for (int i = 0; i < 40; i++)
+                    {
+                        string line = await reader.ReadLineAsync().ConfigureAwait(false);
+                        if (line == null) break;
+                        if (line.StartsWith("ip=")) ip = line.Substring(3);
+                        if (line.StartsWith("loc=")) country = line.Substring(4);
+                    }
+                    IPAddress address;
+                    return IPAddress.TryParse(ip, out address) ? new ExitInfo(address.ToString(), country) : null;
+                }
+            }
+            catch (Exception error)
+            {
+                if (!(error is WebException || error is IOException)) throw;
+                token.ThrowIfCancellationRequested();
+                throw new ProxyFailure(timeout.IsCancellationRequested ?
+                    "Истекло время проверки внешнего IP через Amnezia и IPRoyal." :
+                    "Не удалось проверить внешний IP по цепочке через Amnezia и IPRoyal.", error);
+            }
+        }
+    }
+
+    internal static void ConfirmExit(ExitInfo info)
+    {
+        if (info == null || info.Address != HttpRelay.UpstreamAddress || info.Country != "SG")
+            throw new ProxyFailure("Проверка через Amnezia не подтвердила IP " + HttpRelay.UpstreamAddress + " и страну Сингапур.");
+    }
+
+    private static IPAddress[] ConfirmAmneziaUdp(int port, int service, CancellationToken token)
+    {
+        try
+        {
+            using (var tcp = new TcpClient())
+            using (var udp = new UdpClient(0))
+            using (token.Register(tcp.Close))
+            using (token.Register(udp.Close))
+            {
+                tcp.Connect(IPAddress.Loopback, port);
+                tcp.ReceiveTimeout = tcp.SendTimeout = udp.Client.ReceiveTimeout = 5200;
+                var wire = tcp.GetStream();
+                Write(wire, new byte[] { 5, 1, 0 });
+                if (!Read(wire, 2).SequenceEqual(new byte[] { 5, 0 })) throw new IOException();
+                var endpoint = (IPEndPoint)udp.Client.LocalEndPoint;
+                Write(wire, new byte[] { 5, 3, 0, 1, 0, 0, 0, 0, (byte)(endpoint.Port >> 8), (byte)endpoint.Port });
+                var header = Read(wire, 4);
+                if (!header.SequenceEqual(new byte[] { 5, 0, 0, 1 })) throw new IOException();
+                var reply = Read(wire, 6);
+                udp.Connect(IPAddress.Loopback, reply[4] * 256 + reply[5]);
+                byte[] query = new byte[] { 0, 0, 0, 1, 208, 67, 222, 222, 0, 53 }.Concat(IpQuery()).ToArray();
+                udp.Send(query, query.Length);
+                var sender = new IPEndPoint(IPAddress.Any, 0);
+                byte[] packet = udp.Receive(ref sender);
+                if (packet.Length < 22 || !packet.Take(10).SequenceEqual(query.Take(10)) ||
+                    !IpAnswer(packet.Skip(10).ToArray(), IPAddress.Parse(HttpRelay.UpstreamAddress)))
+                    throw new IOException();
+                var peers = TcpRows(false).Concat(TcpRows(true)).Where(r => r.State == 5 && r.Pid == service &&
+                    !IPAddress.IsLoopback(r.Remote) && !r.Remote.Equals(IPAddress.Any) && !r.Remote.Equals(IPAddress.IPv6Any))
+                    .Select(r => r.Remote).Distinct().ToArray();
+                if (peers.Length == 0) throw new ProxyFailure("Не удалось определить адрес соединения Amnezia для маршрутизации TUN.");
+                return peers;
+            }
+        }
+        catch (Exception error)
+        {
+            if (!(error is IOException || error is SocketException || error is ObjectDisposedException)) throw;
+            token.ThrowIfCancellationRequested();
+            throw new ProxyFailure("UDP через локальный прокси Amnezia не подтверждён. Системные маршруты не включены.", error);
+        }
+    }
+
+    private static void ConfirmRoutedUdp(CancellationToken token)
+    {
+        try
+        {
+            using (var udp = new UdpClient())
+            using (token.Register(udp.Close))
+            {
+                udp.Connect("208.67.222.222", 53);
+                udp.Client.ReceiveTimeout = 5500;
+                byte[] query = IpQuery();
+                udp.Send(query, query.Length);
+                var reply = new IPEndPoint(IPAddress.Any, 0);
+                if (!IpAnswer(udp.Receive(ref reply), IPAddress.Parse(HttpRelay.UpstreamAddress))) throw new IOException();
+            }
+        }
+        catch (Exception error)
+        {
+            if (!(error is IOException || error is SocketException || error is ObjectDisposedException)) throw;
+            token.ThrowIfCancellationRequested();
+            throw new ProxyFailure("UDP из обычного приложения Windows не подтвердил выход через Сингапур.", error);
+        }
+    }
+
+    internal static byte[] IpQuery()
+    {
+        return new byte[] { 0x51, 0xf1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+            4, 109, 121, 105, 112, 7, 111, 112, 101, 110, 100, 110, 115, 3, 99, 111, 109, 0, 0, 1, 0, 1 };
+    }
+
+    internal static bool IpAnswer(byte[] data, IPAddress expected)
+    {
+        if (data.Length < 12 || data[0] != 0x51 || data[1] != 0xf1 || (data[2] & 0x80) == 0 ||
+            (data[3] & 0x0f) != 0 || data[4] != 0 || data[5] != 1) return false;
+        int offset = NameEnd(data, 12) + 4;
+        int count = data[6] * 256 + data[7];
+        for (int i = 0; i < count && offset <= data.Length - 10; i++)
+        {
+            offset = NameEnd(data, offset);
+            if (offset > data.Length - 10) return false;
+            int size = data[offset + 8] * 256 + data[offset + 9];
+            if (offset + 10 + size > data.Length) return false;
+            if (data[offset] == 0 && data[offset + 1] == 1 && data[offset + 2] == 0 && data[offset + 3] == 1 &&
+                size == 4 && data.Skip(offset + 10).Take(4).SequenceEqual(expected.GetAddressBytes()))
+                return true;
+            offset += 10 + size;
+        }
+        return false;
+    }
+
+    private static int NameEnd(byte[] data, int offset)
+    {
+        while (offset < data.Length)
+        {
+            int length = data[offset++];
+            if (length == 0) return offset;
+            if ((length & 0xc0) == 0xc0) return offset + 1;
+            if (length > 63) break;
+            offset += length;
+        }
+        return data.Length;
+    }
+
+    private static int Owner(int port)
+    {
+        int pid = LocalPortOwner(port, AmneziaServicePath);
+        if (pid != 0) return pid;
+        throw new ProxyFailure("Порт локального прокси не принадлежит установленной службе AmneziaVPN.");
+    }
+
+    internal static int LocalPortOwner(int port, string executable)
+    {
+        var row = TcpRows(false).FirstOrDefault(r => r.State == 2 && r.Port == port && r.Local.Equals(IPAddress.Loopback));
+        if (row != null)
+        {
+            try
+            {
+                using (var process = Process.GetProcessById(row.Pid))
+                    if (String.Equals(process.MainModule.FileName, executable, StringComparison.OrdinalIgnoreCase)) return row.Pid;
+            }
+            catch (ArgumentException) { }
+            catch (Win32Exception) { }
+            catch (InvalidOperationException) { }
+        }
+        return 0;
+    }
+
+    private static int FreePort()
+    {
+        var socket = new TcpListener(IPAddress.Loopback, 18792);
+        try { socket.Start(); return ((IPEndPoint)socket.LocalEndpoint).Port; }
+        catch (SocketException) { socket = new TcpListener(IPAddress.Loopback, 0); socket.Start(); return ((IPEndPoint)socket.LocalEndpoint).Port; }
+        finally { socket.Stop(); }
+    }
+
+    private static byte[] Read(Stream stream, int length)
+    {
+        var bytes = new byte[length];
+        for (int offset = 0; offset < length;)
+        {
+            int count = stream.Read(bytes, offset, length - offset);
+            if (count == 0) throw new EndOfStreamException();
+            offset += count;
+        }
+        return bytes;
+    }
+    private static void Write(Stream stream, byte[] bytes) { stream.Write(bytes, 0, bytes.Length); }
+
+    public void Dispose()
+    {
+        routes.Dispose();
+        job.Dispose();
+        if (engine != null) { engine.Dispose(); engine = null; }
+        if (guard != null) { guard.Dispose(); guard = null; }
+    }
+
+    private sealed class TcpRow
+    {
+        internal int State, Pid, Port;
+        internal IPAddress Local, Remote;
+    }
+
+    private static IEnumerable<TcpRow> TcpRows(bool v6)
+    {
+        int size = 0, family = v6 ? 23 : 2;
+        GetExtendedTcpTable(IntPtr.Zero, ref size, false, family, 5, 0);
+        for (int attempt = 0; attempt < 3 && size >= 4; attempt++)
+        {
+            IntPtr data = Marshal.AllocHGlobal(size);
+            try
+            {
+                uint result = GetExtendedTcpTable(data, ref size, false, family, 5, 0);
+                if (result == 122) continue;
+                if (result != 0) throw new Win32Exception((int)result);
+                int count = Marshal.ReadInt32(data), stride = v6 ? 56 : 24;
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr row = IntPtr.Add(data, 4 + i * stride);
+                    byte[] local = new byte[v6 ? 16 : 4], remote = new byte[local.Length];
+                    Marshal.Copy(IntPtr.Add(row, v6 ? 0 : 4), local, 0, local.Length);
+                    Marshal.Copy(IntPtr.Add(row, v6 ? 24 : 12), remote, 0, remote.Length);
+                    int port = v6 ? 20 : 8;
+                    yield return new TcpRow { Local = new IPAddress(local), Remote = new IPAddress(remote),
+                        State = Marshal.ReadInt32(row, v6 ? 48 : 0), Pid = Marshal.ReadInt32(row, v6 ? 52 : 20),
+                        Port = Marshal.ReadByte(row, port) * 256 + Marshal.ReadByte(row, port + 1) };
+                }
+                yield break;
+            }
+            finally { Marshal.FreeHGlobal(data); }
+        }
+        throw new IOException("Unable to read the Windows TCP table.");
+    }
+    [DllImport("iphlpapi.dll")] private static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool order, int family, int kind, uint reserved);
+    [DllImport("iphlpapi.dll")] private static extern uint GetBestInterface(uint address, out uint index);
+}
