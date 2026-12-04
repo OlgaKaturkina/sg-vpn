@@ -16,7 +16,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.2.9.0")]
+[assembly: AssemblyFileVersion("1.2.12.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -27,6 +27,7 @@ internal sealed class SgWindow : Form
     private readonly Label state, detail, exit, endpoint, notice;
     private readonly SoftButton toggle, releaseLock, openBrowser, check, editCredentials;
     private readonly SoftButton closeApp;
+    private readonly SoftButton checkAntigravity;
     private readonly ComboBox browserChoice, mode;
     private readonly Label upstream;
     private readonly System.Windows.Forms.Timer monitor;
@@ -36,6 +37,7 @@ internal sealed class SgWindow : Form
     private HttpRelay relay;
     private SystemTunnel tunnel;
     private BrowserSession browser;
+    private AntigravityCheckWindow diagnostics;
     private CancellationTokenSource pending;
     private ExitInfo verified;
     private ConnectionLog activeLog;
@@ -50,10 +52,10 @@ internal sealed class SgWindow : Form
 
     private bool SystemMode { get { return mode.SelectedIndex == 1; } }
 
-    internal SgWindow(bool connectSystem = false)
+    internal SgWindow(bool connectSystem = false, bool connectHttp = false)
     {
         Text = "SG VPN";
-        ClientSize = new Size(774, 551);
+        ClientSize = new Size(774, 610);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         StartPosition = FormStartPosition.CenterScreen;
         MaximizeBox = false;
@@ -64,7 +66,7 @@ internal sealed class SgWindow : Form
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
 
         var sidebar = new Panel { BackColor = Accent, ForeColor = SgColors.White };
-        Add(this, sidebar, 0, 0, 264, 551);
+        Add(this, sidebar, 0, 0, 264, 610);
         var mark = new PictureBox { Image = Symbols.Brand(54), SizeMode = PictureBoxSizeMode.Zoom };
         Add(sidebar, mark, 27, 29, 54, 54);
         var title = Label(sidebar, "SG VPN", 24, 100, 216, 44);
@@ -128,9 +130,12 @@ internal sealed class SgWindow : Form
         endpoint.ForeColor = Muted;
         notice = Label(this, "", 296, 493, 446, 42);
         notice.ForeColor = Muted;
+        Separator(541);
+        checkAntigravity = Button(this, "Проверить DNS и Antigravity", "network", 296, 553, 446, 40, false);
+        checkAntigravity.Click += ShowAntigravityDiagnostics;
 
         mode.SelectedIndexChanged += delegate { PresentMode(); };
-        mode.SelectedIndex = 1;
+        mode.SelectedIndex = connectHttp ? 0 : 1;
         monitor = new System.Windows.Forms.Timer { Interval = 2000 };
         monitor.Tick += async delegate
         {
@@ -177,7 +182,7 @@ internal sealed class SgWindow : Form
             {
                 if (Credentials.Read() == null) EditCredentials();
                 PresentMode();
-                if (connectSystem && SystemTunnel.IsAdministrator() && Credentials.Read() != null)
+                if ((connectHttp || (connectSystem && SystemTunnel.IsAdministrator())) && Credentials.Read() != null)
                     BeginInvoke(new Action(() => Toggle(this, EventArgs.Empty)));
             }
             catch (Win32Exception error)
@@ -249,13 +254,13 @@ internal sealed class SgWindow : Form
         RefreshControls();
     }
 
-    private static void Add(Control parent, Control child, int x, int y, int width, int height)
+    internal static void Add(Control parent, Control child, int x, int y, int width, int height)
     {
         child.SetBounds(x, y, width, height);
         parent.Controls.Add(child);
     }
 
-    private static Label Label(Control parent, string text, int x, int y, int width, int height)
+    internal static Label Label(Control parent, string text, int x, int y, int width, int height)
     {
         var label = new Label { Text = text, UseMnemonic = false };
         Add(parent, label, x, y, width, height);
@@ -272,7 +277,7 @@ internal sealed class SgWindow : Form
         Add(this, new Label { BackColor = SgColors.Rule }, 296, y, 446, 1);
     }
 
-    private static SoftButton Button(Control parent, string text, string symbol, int x, int y, int width, int height, bool primary)
+    internal static SoftButton Button(Control parent, string text, string symbol, int x, int y, int width, int height, bool primary)
     {
         var button = new SoftButton
         {
@@ -310,6 +315,7 @@ internal sealed class SgWindow : Form
             Disconnect();
             return;
         }
+        if (diagnostics != null) diagnostics.Close();
         bool useSystem = SystemMode;
         var log = new ConnectionLog(useSystem ? "Системное подключение" : "HTTP-прокси");
         log.Step("Учётные данные Windows");
@@ -541,8 +547,20 @@ internal sealed class SgWindow : Form
         }
     }
 
+    private void ShowAntigravityDiagnostics(object sender, EventArgs args)
+    {
+        if (diagnostics != null) { diagnostics.Activate(); return; }
+        string proxy = relay == null ? null : "http://" + relay.Address;
+        string route = relay != null ? "HTTPS через локальный HTTP-прокси SG VPN" :
+            tunnel != null ? "HTTPS через системный режим SG VPN" : "HTTPS через текущий маршрут Windows";
+        diagnostics = new AntigravityCheckWindow(proxy, route);
+        diagnostics.FormClosed += delegate { diagnostics = null; };
+        diagnostics.Show(this);
+    }
+
     private void Disconnect()
     {
+        if (diagnostics != null) diagnostics.Close();
         if (pending != null)
         {
             stopping = true;
@@ -586,6 +604,7 @@ internal sealed class SgWindow : Form
         mode.Enabled = !active && !busy;
         releaseLock.Enabled = !stopping;
         closeApp.Enabled = !exitRequested;
+        checkAntigravity.Enabled = !busy && !exitRequested;
         openBrowser.Enabled = !SystemMode && active && !busy && browserChoice.Items.Count != 0;
         browserChoice.Enabled = !SystemMode && !busy && browserChoice.Items.Count != 0;
         check.Enabled = active && !busy && (tunnel == null || tunnel.Running);
@@ -782,6 +801,7 @@ internal static class Program
         {
             bool acquired;
             bool connectSystem = arguments.Length == 1 && arguments[0] == "--connect-system";
+            bool connectHttp = arguments.Length == 1 && arguments[0] == "--connect-http";
             bool system = connectSystem || (arguments.Length == 1 && arguments[0] == "--system-ui");
             try { acquired = singleton.WaitOne(system ? 8000 : 0); }
             catch (AbandonedMutexException) { acquired = true; }
@@ -790,7 +810,7 @@ internal static class Program
                 MessageBox.Show("SG VPN уже запущен.", "SG VPN", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }
-            try { using (var window = new SgWindow(connectSystem)) Application.Run(window); }
+            try { using (var window = new SgWindow(connectSystem, connectHttp)) Application.Run(window); }
             finally { singleton.ReleaseMutex(); }
         }
         return 0;

@@ -87,10 +87,13 @@ internal sealed class HttpRelay : IDisposable
     private async void Serve(TcpClient client)
     {
         TcpClient remote = null;
+        NetworkStream localStream = null, upstreamStream = null;
         try
         {
-            client.NoDelay = true;
-            var localStream = client.GetStream();
+            Socket clientSocket = client.Client;
+            if (clientSocket == null) return;
+            clientSocket.NoDelay = true;
+            localStream = new NetworkStream(clientSocket, false);
             Header request;
             using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(12)))
             using (limit.Token.Register(client.Close))
@@ -111,13 +114,13 @@ internal sealed class HttpRelay : IDisposable
 
             bool direct = SiteExclusions.IsDirect(excludedSites, destination);
             remote = new TcpClient(direct && Socket.OSSupportsIPv6 ? AddressFamily.InterNetworkV6 : upstream.AddressFamily);
-            if (direct && remote.Client.AddressFamily == AddressFamily.InterNetworkV6) remote.Client.DualMode = true;
+            Socket remoteSocket = remote.Client;
+            if (direct && remoteSocket.AddressFamily == AddressFamily.InterNetworkV6) remoteSocket.DualMode = true;
             lock (gate)
             {
                 if (disposed) return;
                 clients.Add(remote);
             }
-            NetworkStream upstreamStream;
             Header response = null;
             try
             {
@@ -126,8 +129,8 @@ internal sealed class HttpRelay : IDisposable
                 {
                     if (direct) await connectDirect(remote, destination).ConfigureAwait(false);
                     else await remote.ConnectAsync(upstream.Address, upstream.Port).ConfigureAwait(false);
-                    remote.NoDelay = true;
-                    upstreamStream = remote.GetStream();
+                    remoteSocket.NoDelay = true;
+                    upstreamStream = new NetworkStream(remoteSocket, false);
                     if (!tunnel || !direct)
                         await SendRequest(upstreamStream, request, line, tunnel, direct ? destination : null).ConfigureAwait(false);
                     if (tunnel && !direct)
@@ -137,6 +140,7 @@ internal sealed class HttpRelay : IDisposable
             catch (Exception error)
             {
                 if (!IsConnectionError(error)) throw;
+                if (upstreamStream != null) upstreamStream.Dispose();
                 upstreamStream = null;
             }
             if (upstreamStream == null)
@@ -163,8 +167,8 @@ internal sealed class HttpRelay : IDisposable
             }
 
             await request.WriteRemainder(upstreamStream).ConfigureAwait(false);
-            var outgoing = Copy(localStream, upstreamStream, remote.Client);
-            var incoming = Copy(upstreamStream, localStream, client.Client);
+            var outgoing = Copy(localStream, upstreamStream, remoteSocket);
+            var incoming = Copy(upstreamStream, localStream, clientSocket);
             // The upstream response ending closes this session. Client EOF still permits a response.
             await incoming.ConfigureAwait(false);
             client.Close();
@@ -176,6 +180,8 @@ internal sealed class HttpRelay : IDisposable
         {
             client.Close();
             if (remote != null) remote.Close();
+            if (localStream != null) localStream.Dispose();
+            if (upstreamStream != null) upstreamStream.Dispose();
             lock (gate)
             {
                 clients.Remove(client);

@@ -26,6 +26,16 @@ internal static class NetworkChecks
             if (args.Length == 1 && args[0] == "--provider-rejection") { CheckProviderRejection(); return 0; }
             if (args.Length == 1 && args[0] == "--saved-account") { CheckSavedAccount(); return 0; }
             if (args.Length == 1 && args[0] == "--system-profile") { CheckSystemProfile(); return 0; }
+            if (args.Length == 1 && args[0] == "--antigravity-diagnostics")
+            {
+                var probes = AntigravityDiagnostics.Hosts.Select(host =>
+                    AntigravityDiagnostics.Probe(host, null, CancellationToken.None));
+                var results = Task.WhenAll(probes).GetAwaiter().GetResult();
+                foreach (var row in results) Console.WriteLine(row.Host + " | " + row.Dns + " | " + row.Https);
+                Assert(results.All(result => result.Dns == "Адрес получен" && result.Https.StartsWith("HTTP ")),
+                    "One or more Google endpoints failed DNS or HTTPS diagnostics.");
+                return 0;
+            }
             if (args.Length == 1 && args[0] == "--amnezia-import")
             {
                 var saved = AmneziaSiteImport.Read();
@@ -40,6 +50,7 @@ internal static class NetworkChecks
             CheckConnectionLogAndOutage();
             CheckVault();
             CheckRelay();
+            CheckConcurrentRelayShutdown();
             CheckAmneziaImport();
             CheckSiteExclusions();
             CheckFailure();
@@ -619,6 +630,25 @@ internal static class NetworkChecks
         }
     }
 
+    private static void CheckConcurrentRelayShutdown()
+    {
+        var upstream = Listen();
+        try
+        {
+            for (int attempt = 0; attempt < 32; attempt++)
+            {
+                using (var relay = new HttpRelay(new NetworkCredential("fixture", "fixture"), Endpoint(upstream), 0))
+                using (var client = Local(relay.Port))
+                {
+                    relay.Dispose();
+                    Assert(Refuses(relay.Port), "The HTTP listener remained reachable after shutdown.");
+                }
+            }
+        }
+        finally { upstream.Stop(); }
+        Console.WriteLine("PASS relay shutdown during concurrent client acceptance");
+    }
+
     private static string ExpectFailure(HttpRelay relay)
     {
         try { relay.CheckAuthentication(CancellationToken.None).GetAwaiter().GetResult(); }
@@ -672,6 +702,14 @@ internal static class NetworkChecks
 
     private static void CheckUi()
     {
+        using (var http = new SgWindow(connectHttp: true))
+            Assert(http.Controls.OfType<ComboBox>().Single(control => control.AccessibleName == "Режим подключения")
+                .SelectedIndex == 0, "The HTTP launch option did not select the HTTP-only mode.");
+        using (var diagnostics = new AntigravityCheckWindow(null, "HTTPS через системный режим SG VPN"))
+        {
+            CheckBounds(diagnostics);
+            Assert(diagnostics.Controls.OfType<ListView>().Single().Columns.Count == 3, "DNS or HTTPS results are missing.");
+        }
         Application.EnableVisualStyles();
         using (var window = new SgWindow())
         using (var system = new SgWindow(true))
