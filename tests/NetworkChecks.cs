@@ -27,6 +27,7 @@ internal static class NetworkChecks
             if (args.Length == 1 && args[0] == "--provider-rejection") { CheckProviderRejection(); return 0; }
             if (args.Length == 1 && args[0] == "--saved-account") { CheckSavedAccount(); return 0; }
             if (args.Length == 1 && args[0] == "--system-profile") { CheckSystemProfile(); return 0; }
+            if (args.Length == 1 && args[0] == "--chain-diagnostics") { CheckStartupChainDiagnostics(); return 0; }
             if (args.Length == 2 && args[0] == "--published-update")
             {
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
@@ -64,6 +65,7 @@ internal static class NetworkChecks
             if (args.Length == 1 && args[0] == "--ui") { CheckUi(); CheckTrayLifecycle(); return 0; }
             CheckAmneziaStartup();
             CheckConnectionLogAndOutage();
+            CheckStartupChainDiagnostics();
             CheckReleaseUpdate();
             CheckVault();
             CheckRelay();
@@ -231,6 +233,56 @@ internal static class NetworkChecks
             if (Directory.Exists(folder)) Directory.Delete(folder);
         }
         Console.WriteLine("PASS connection log, safe diagnostics, rotation and keeping the system session on outage");
+    }
+
+    private static void CheckStartupChainDiagnostics()
+    {
+        var credentials = new NetworkCredential("fixture-user", "fixture-password");
+        var target = IPAddress.Parse("203.0.113.10");
+        const int socksPort = 1080;
+        foreach (bool refuseLogin in new[] { true, false })
+        {
+            var amnezia = Listen();
+            var path = Path.GetTempFileName();
+            try
+            {
+                var reply = Task.Run(() =>
+                {
+                    using (var client = Accept(amnezia))
+                    {
+                        var stream = client.GetStream();
+                        Assert(ReadExact(stream, 3) == "\u0005\u0001\u0000", "Expected Amnezia greeting.");
+                        Write(stream, "\u0005\u0000");
+                        Assert(ReadExact(stream, 10).Substring(0, 4) == "\u0005\u0001\u0000\u0001", "Expected Amnezia CONNECT.");
+                        Write(stream, "\u0005\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0000");
+                        Assert(ReadExact(stream, 3) == "\u0005\u0001\u0002", "Expected IPRoyal authentication method.");
+                        Write(stream, "\u0005\u0002");
+                        string auth = ReadExact(stream, 3 + credentials.UserName.Length + credentials.Password.Length);
+                        Assert(auth.Contains(credentials.UserName) && auth.EndsWith(credentials.Password),
+                            "Expected fixture credentials in the SOCKS5 request.");
+                        Write(stream, refuseLogin ? "\u0001\u0001" : "\u0001\u0000");
+                        if (!refuseLogin)
+                        {
+                            ReadExact(stream, 10);
+                            Write(stream, "\u0005\u0000\u0000\u0001\u0000\u0000\u0000\u0000\u0000\u0000");
+                            Assert(stream.ReadByte() == 0x16, "Expected a TLS handshake before disconnecting.");
+                        }
+                    }
+                });
+                var log = new ConnectionLog("Тест", path);
+                SystemTunnel.DiagnoseStartupChain(Endpoint(amnezia).Port, target, socksPort, credentials, log, CancellationToken.None);
+                Assert(reply.Wait(5000), "The SOCKS diagnostic fixture did not finish.");
+                string contents = File.ReadAllText(path, Encoding.UTF8);
+                string expected = refuseLogin ? "Диагностика — Авторизация SOCKS5 IPRoyal" : "Диагностика — TLS до Cloudflare";
+                Assert(contents.Contains(expected) && (refuseLogin ? contents.Contains("0x01") :
+                    contents.Contains("SOCKS5 CONNECT от IPRoyal до Cloudflare: туннель открыт.")),
+                    "The log did not isolate the failing link of the startup chain.");
+                Assert(!contents.Contains(credentials.UserName) && !contents.Contains(credentials.Password),
+                    "SOCKS5 credentials must stay out of the connection log.");
+            }
+            finally { amnezia.Stop(); File.Delete(path); }
+        }
+        Console.WriteLine("PASS detailed startup log distinguishes failed SOCKS5 authentication from TLS failure, without credentials");
     }
 
     private static void CheckAmneziaStartup()

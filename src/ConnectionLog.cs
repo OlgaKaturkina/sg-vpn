@@ -40,7 +40,7 @@ internal sealed class ConnectionLog
             var socket = error as SocketException;
             var web = error as WebException;
             var win32 = error as Win32Exception;
-            if (socket != null) line.Append(' ').Append(socket.SocketErrorCode);
+            if (socket != null) line.Append(' ').Append(socket.SocketErrorCode).Append(' ').Append((int)socket.SocketErrorCode);
             else if (web != null)
             {
                 line.Append(' ').Append(web.Status);

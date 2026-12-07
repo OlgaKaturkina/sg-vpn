@@ -7,9 +7,11 @@ using System.IO.Pipes;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -79,7 +81,19 @@ internal sealed class SystemTunnel : IDisposable
                     directNetwork.Name, SiteExclusions.CachePath), token);
             session.WaitFor(mixedPort, adapterName, token);
             log.Step("Проверка TCP и внешнего IP через Amnezia и IPRoyal");
-            ConfirmExit(CheckExit("http://127.0.0.1:" + mixedPort, token).GetAwaiter().GetResult());
+            log.Record("Маршрут проверки: SGVpnTun 127.0.0.1:" + mixedPort + ", Amnezia 127.0.0.1:" +
+                session.AmneziaPort + ", IPRoyal SOCKS5 порт " + SocksPort + ".");
+            try
+            {
+                ConfirmExit(CheckExit("http://127.0.0.1:" + mixedPort, token, log).GetAwaiter().GetResult(), log);
+            }
+            catch (ProxyFailure error)
+            {
+                if (error.InnerException != null && !token.IsCancellationRequested)
+                    DiagnoseStartupChain(session.AmneziaPort, IPAddress.Parse(HttpRelay.UpstreamAddress), SocksPort,
+                        credentials, log, token, service);
+                throw;
+            }
             log.Step("Проверка UDP через локальный прокси Amnezia");
             IPAddress[] peers = ConfirmAmneziaUdp(mixedPort, service, token);
             log.Step("Настройка сетевого адаптера SG VPN");
@@ -98,7 +112,7 @@ internal sealed class SystemTunnel : IDisposable
             log.Step("Установка маршрутов Windows");
             session.routes.Install(i4, i6, peers);
             log.Step("Проверка системного выхода TCP через Сингапур");
-            ConfirmExit(CheckExit(null, token).GetAwaiter().GetResult());
+            ConfirmExit(CheckExit(null, token, log).GetAwaiter().GetResult(), log);
             log.Step("Проверка системного выхода UDP через Сингапур");
             ConfirmRoutedUdp(token);
             token.ThrowIfCancellationRequested();
@@ -297,8 +311,11 @@ internal sealed class SystemTunnel : IDisposable
             n.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString() == TunRoutes.Address6));
     }
 
-    internal static async Task<ExitInfo> CheckExit(string proxy, CancellationToken token)
+    internal static async Task<ExitInfo> CheckExit(string proxy, CancellationToken token, ConnectionLog log = null)
     {
+        var clock = Stopwatch.StartNew();
+        string phase = "ожидание HTTPS-ответа";
+        if (log != null) log.Record("HTTPS-проверка Cloudflare " + CheckAddress + ":443, тайм-аут 10 с.");
         var request = (HttpWebRequest)WebRequest.Create("https://" + CheckAddress + "/cdn-cgi/trace?sg=" + Guid.NewGuid().ToString("N"));
         request.Proxy = proxy == null ? null : new WebProxy(proxy);
         request.AllowAutoRedirect = request.KeepAlive = false;
@@ -308,9 +325,12 @@ internal sealed class SystemTunnel : IDisposable
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
             try
             {
-                using (var response = await request.GetResponseAsync().ConfigureAwait(false))
+                using (var response = (HttpWebResponse)await request.GetResponseAsync().ConfigureAwait(false))
                 using (var reader = new StreamReader(response.GetResponseStream()))
                 {
+                    if (log != null) log.Record("Cloudflare ответил HTTP " + (int)response.StatusCode + " за " +
+                        clock.ElapsedMilliseconds + " мс.");
+                    phase = "чтение ответа Cloudflare";
                     string ip = null, country = null;
                     for (int i = 0; i < 40; i++)
                     {
@@ -327,6 +347,8 @@ internal sealed class SystemTunnel : IDisposable
             {
                 if (!(error is WebException || error is IOException)) throw;
                 token.ThrowIfCancellationRequested();
+                if (log != null) log.Record("HTTPS-проверка: " + phase + ", прошло " + clock.ElapsedMilliseconds +
+                    " мс" + (timeout.IsCancellationRequested ? ", истёк тайм-аут." : "."));
                 throw new ProxyFailure(timeout.IsCancellationRequested ?
                     "Истекло время проверки внешнего IP через Amnezia и IPRoyal." :
                     "Не удалось проверить внешний IP по цепочке через Amnezia и IPRoyal.", error);
@@ -334,10 +356,129 @@ internal sealed class SystemTunnel : IDisposable
         }
     }
 
-    internal static void ConfirmExit(ExitInfo info)
+    internal static void ConfirmExit(ExitInfo info, ConnectionLog log = null)
     {
-        if (info == null || info.Address != HttpRelay.UpstreamAddress || info.Country != "SG")
-            throw new ProxyFailure("Проверка через Amnezia не подтвердила IP " + HttpRelay.UpstreamAddress + " и страну Сингапур.");
+        string reason;
+        if (info == null) reason = "Ответ Cloudflare не содержит корректного внешнего IP.";
+        else if (info.Address != HttpRelay.UpstreamAddress) reason = "Внешний IP не совпал с адресом IPRoyal из настроек.";
+        else if (info.Country != "SG") reason = String.IsNullOrEmpty(info.Country) ?
+            "Cloudflare не вернул страну выхода." : "Cloudflare не подтвердил страну выхода Сингапур.";
+        else return;
+        if (log != null) log.Record(reason);
+        throw new ProxyFailure(reason);
+    }
+
+    internal static void DiagnoseStartupChain(int amneziaPort, IPAddress upstream, int socksPort,
+        NetworkCredential credentials, ConnectionLog log, CancellationToken token, int service = 0)
+    {
+        var clock = Stopwatch.StartNew();
+        string stage = "TCP до локального прокси Amnezia";
+        using (var socket = new TcpClient(AddressFamily.InterNetwork))
+        using (var limit = CancellationTokenSource.CreateLinkedTokenSource(token))
+        using (limit.Token.Register(socket.Close))
+        {
+            limit.CancelAfter(TimeSpan.FromSeconds(6));
+            log.Record("Дополнительная диагностика через Amnezia: лимит 6 с.");
+            try
+            {
+                limit.Token.ThrowIfCancellationRequested();
+                if (service != 0 && LocalPortOwner(amneziaPort, AmneziaServicePath) != service)
+                    throw new ProxyFailure("Порт больше не принадлежит проверенному процессу AmneziaVPN.");
+                socket.Connect(IPAddress.Loopback, amneziaPort);
+                var stream = socket.GetStream();
+                log.Record(stage + ": соединение установлено.");
+                stage = "Приветствие SOCKS5 Amnezia";
+                ProbeSocksReply(stream, new byte[] { 5, 1, 0 }, 5, 0);
+                stage = "SOCKS5 CONNECT от Amnezia до IPRoyal";
+                ProbeSocksConnect(stream, upstream, socksPort);
+                log.Record(stage + ": туннель открыт.");
+                stage = "Выбор метода авторизации SOCKS5 IPRoyal";
+                ProbeSocksReply(stream, new byte[] { 5, 1, 2 }, 5, 2);
+                stage = "Авторизация SOCKS5 IPRoyal";
+                ProbeSocksAuth(stream, credentials);
+                log.Record(stage + ": принята.");
+                stage = "SOCKS5 CONNECT от IPRoyal до Cloudflare";
+                ProbeSocksConnect(stream, IPAddress.Parse(CheckAddress), 443);
+                log.Record(stage + ": туннель открыт.");
+                stage = "TLS до Cloudflare";
+                using (var tls = new SslStream(stream, true))
+                {
+                    tls.AuthenticateAsClient(CheckAddress, null, SslProtocols.Tls12, false);
+                    log.Record(stage + ": согласован.");
+                    stage = "HTTPS-ответ Cloudflare";
+                    Write(tls, Encoding.ASCII.GetBytes("GET /cdn-cgi/trace HTTP/1.1\r\nHost: " + CheckAddress +
+                        "\r\nConnection: close\r\n\r\n"));
+                    var status = Read(tls, 12);
+                    int code;
+                    if (Encoding.ASCII.GetString(status, 0, 7) != "HTTP/1." ||
+                        !Int32.TryParse(Encoding.ASCII.GetString(status, 9, 3), out code) || code < 100 || code > 599)
+                        throw new ProxyFailure("Cloudflare вернул некорректную строку статуса HTTP.");
+                    log.Record(stage + ": HTTP " + code + " за " + clock.ElapsedMilliseconds + " мс.");
+                }
+            }
+            catch (Exception error)
+            {
+                if (!token.IsCancellationRequested)
+                    log.Fail("Диагностика — " + stage + ", " + clock.ElapsedMilliseconds + " мс. " +
+                        (limit.IsCancellationRequested ? "Истёк общий тайм-аут диагностики." :
+                            error is ProxyFailure ? error.Message :
+                            error is EndOfStreamException ? "Соединение закрылось до получения полного ответа." :
+                            error is AuthenticationException ? "Не удалось согласовать защищённое соединение TLS." :
+                            "Этап завершился ошибкой."), error);
+            }
+        }
+    }
+
+    private static void ProbeSocksReply(Stream stream, byte[] request, byte version, byte expected)
+    {
+        Write(stream, request);
+        var reply = Read(stream, 2);
+        if (reply[0] != version) throw new ProxyFailure("Некорректная версия ответа SOCKS.");
+        if (reply[1] != expected) throw new ProxyFailure("Код ответа SOCKS 0x" + reply[1].ToString("X2") +
+            ", ожидался 0x" + expected.ToString("X2") + ".");
+    }
+
+    private static void ProbeSocksConnect(Stream stream, IPAddress address, int port)
+    {
+        Write(stream, new byte[] { 5, 1, 0, 1 }.Concat(address.GetAddressBytes())
+            .Concat(new[] { (byte)(port >> 8), (byte)port }).ToArray());
+        var reply = Read(stream, 4);
+        if (reply[0] != 5) throw new ProxyFailure("Некорректная версия ответа SOCKS5.");
+        if (reply[1] != 0) throw new ProxyFailure("SOCKS5 CONNECT отклонён, код 0x" + reply[1].ToString("X2") + ".");
+        int addressBytes;
+        switch (reply[3])
+        {
+            case 1: addressBytes = 4; break;
+            case 3: addressBytes = Read(stream, 1)[0]; break;
+            case 4: addressBytes = 16; break;
+            default: throw new ProxyFailure("Некорректный тип адреса в ответе SOCKS5.");
+        }
+        Read(stream, addressBytes + 2);
+    }
+
+    private static void ProbeSocksAuth(Stream stream, NetworkCredential credentials)
+    {
+        var user = Encoding.UTF8.GetBytes(credentials.UserName);
+        var password = Encoding.UTF8.GetBytes(credentials.Password);
+        byte[] packet = null;
+        try
+        {
+            if (user.Length == 0 || user.Length > 255 || password.Length == 0 || password.Length > 255)
+                throw new ProxyFailure("Длина учётных данных не подходит для авторизации SOCKS5.");
+            packet = new byte[3 + user.Length + password.Length];
+            packet[0] = 1;
+            packet[1] = (byte)user.Length;
+            Buffer.BlockCopy(user, 0, packet, 2, user.Length);
+            packet[2 + user.Length] = (byte)password.Length;
+            Buffer.BlockCopy(password, 0, packet, 3 + user.Length, password.Length);
+            ProbeSocksReply(stream, packet, 1, 0);
+        }
+        finally
+        {
+            Array.Clear(user, 0, user.Length);
+            Array.Clear(password, 0, password.Length);
+            if (packet != null) Array.Clear(packet, 0, packet.Length);
+        }
     }
 
     private static IPAddress[] ConfirmAmneziaUdp(int port, int service, CancellationToken token)

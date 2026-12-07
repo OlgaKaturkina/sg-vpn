@@ -16,7 +16,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.2.13.0")]
+[assembly: AssemblyFileVersion("1.2.14.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -526,9 +526,9 @@ internal sealed class SgWindow : Form
         try
         {
             bool system = tunnel != null;
-            var result = system ? await SystemTunnel.CheckExit(null, operation.Token) : await relay.CheckExit(operation.Token);
+            var result = system ? await SystemTunnel.CheckExit(null, operation.Token, log) : await relay.CheckExit(operation.Token);
             operation.Token.ThrowIfCancellationRequested();
-            if (system) SystemTunnel.ConfirmExit(result);
+            if (system) SystemTunnel.ConfirmExit(result, log);
             ShowExit(result);
             exitFailures = 0;
             if (log != null) log.Record("Проверка подтвердила внешний IP " + result.Address + ".");
