@@ -17,6 +17,9 @@ internal sealed class ReleaseUpdate
     private const string Repo = "OlgaKaturkina/sg-vpn";
     private const string Github = "https://github.com/" + Repo + "/releases/";
     private const string LatestApi = "https://api.github.com/repos/" + Repo + "/releases/latest";
+    private const string LatestPage = Github + "latest";
+    private const string ApiAccept = "application/vnd.github+json";
+    private const string PageAccept = "text/html";
     private const int MaxMetadata = 256 * 1024;
     private const int MaxInstaller = 128 * 1024 * 1024;
     internal static readonly Version InstalledVersion = Version.Parse(((AssemblyFileVersionAttribute)
@@ -24,10 +27,10 @@ internal sealed class ReleaseUpdate
 
     internal readonly Version Version;
     internal readonly Uri DownloadUri;
-    private readonly long size;
+    private readonly long? size;
     private readonly string digest;
 
-    private ReleaseUpdate(Version version, Uri downloadUri, long size, string digest)
+    private ReleaseUpdate(Version version, Uri downloadUri, long? size, string digest)
     {
         Version = version;
         DownloadUri = downloadUri;
@@ -35,14 +38,94 @@ internal sealed class ReleaseUpdate
         this.digest = digest;
     }
 
-    internal static async Task<ReleaseUpdate> Check(string proxy, CancellationToken token, Version installed = null)
+    internal static async Task<ReleaseUpdate> Check(string proxy, CancellationToken token, Version installed = null,
+        ConnectionLog log = null)
+    {
+        installed = installed ?? InstalledVersion;
+        if (log != null) log.Step("Последний релиз через GitHub API");
+        try
+        {
+            string json = await ReadMetadata(new Uri(LatestApi), proxy, ApiAccept, token).ConfigureAwait(false);
+            return Parse(json, installed);
+        }
+        catch (WebException error)
+        {
+            var response = error.Response as HttpWebResponse;
+            if (response == null || (response.StatusCode != HttpStatusCode.Forbidden && (int)response.StatusCode != 429))
+                throw;
+            using (response)
+                if (log != null)
+                    log.Fail(response.Headers["X-RateLimit-Remaining"] == "0" ? "Лимит запросов GitHub API исчерпан." :
+                        "GitHub API отклонил запрос.", error);
+        }
+
+        if (log != null) log.Step("Последний релиз через страницу GitHub Releases");
+        string tag = await ReadPublicTag(proxy, token).ConfigureAwait(false);
+        Version offered = ParseTag(tag);
+        if (offered.CompareTo(installed) <= 0) return null;
+        if (log != null) log.Step("Контрольная сумма установщика на странице GitHub Releases");
+        string assets = await ReadMetadata(new Uri(Github + "expanded_assets/" + tag), proxy, PageAccept, token)
+            .ConfigureAwait(false);
+        return ParsePublicAsset(assets, tag);
+    }
+
+    private static async Task<string> ReadMetadata(Uri uri, string proxy, string accept, CancellationToken token)
     {
         using (var buffer = new MemoryStream())
         {
-            await Transfer(new Uri(LatestApi), proxy, buffer, MaxMetadata, true, TimeSpan.FromSeconds(20), token)
+            await Transfer(uri, proxy, buffer, MaxMetadata, accept, false, TimeSpan.FromSeconds(20), token)
                 .ConfigureAwait(false);
-            return Parse(Encoding.UTF8.GetString(buffer.ToArray()), installed ?? InstalledVersion);
+            return Encoding.UTF8.GetString(buffer.ToArray());
         }
+    }
+
+    private static async Task<string> ReadPublicTag(string proxy, CancellationToken token)
+    {
+        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+        {
+            deadline.CancelAfter(TimeSpan.FromSeconds(20));
+            deadline.Token.ThrowIfCancellationRequested();
+            var location = new Uri(LatestPage);
+            var request = CreateRequest(location, proxy, PageAccept);
+            using (deadline.Token.Register(request.Abort))
+            using (var response = (HttpWebResponse)await request.GetResponseAsync().ConfigureAwait(false))
+            {
+                Uri latest;
+                if (!IsRedirect(response.StatusCode) ||
+                    !Uri.TryCreate(location, response.Headers[HttpResponseHeader.Location], out latest))
+                    throw InvalidRelease();
+                return GetPublicTag(latest);
+            }
+        }
+    }
+
+    internal static string GetPublicTag(Uri latest)
+    {
+        const string prefix = Github + "tag/";
+        if (!latest.AbsoluteUri.StartsWith(prefix, StringComparison.Ordinal)) throw InvalidRelease();
+        string tag = latest.AbsoluteUri.Substring(prefix.Length);
+        ParseTag(tag);
+        return tag;
+    }
+
+    internal static ReleaseUpdate ParsePublicAsset(string html, string tag)
+    {
+        Version version = ParseTag(tag);
+        var download = new Uri(Github + "download/" + tag + "/" + AssetName);
+        string href = @"\shref\s*=\s*""" + Regex.Escape(download.AbsolutePath) + @"""";
+        var rows = Regex.Matches(html, @"<li\b[^>]*>.*?</li\s*>", RegexOptions.Singleline);
+        Match item = null;
+        foreach (Match row in rows)
+        {
+            if (!Regex.IsMatch(row.Value, href, RegexOptions.CultureInvariant)) continue;
+            if (item != null) throw InvalidRelease();
+            item = row;
+        }
+        if (item == null) throw InvalidRelease();
+        var digests = Regex.Matches(item.Value, @"<clipboard-copy\b[^>]*\svalue\s*=\s*""sha256:([a-fA-F0-9]{64})""");
+        if (digests.Count != 1) throw InvalidRelease();
+        // GitHub displays a rounded size here. Enforce the global cap and verify the exact SHA-256.
+        return new ReleaseUpdate(version, download, null, digests[0].Groups[1].Value);
     }
 
     internal static ReleaseUpdate Parse(string json, Version installed)
@@ -51,11 +134,8 @@ internal sealed class ReleaseUpdate
         try { release = new JavaScriptSerializer { MaxJsonLength = MaxMetadata, RecursionLimit = 32 }.Deserialize<GithubRelease>(json); }
         catch (ArgumentException) { throw InvalidRelease(); }
         catch (InvalidOperationException) { throw InvalidRelease(); }
-        Version offered;
-        if (release == null || release.tag_name == null ||
-            !Regex.IsMatch(release.tag_name, @"\Av\d+\.\d+\.\d+\z", RegexOptions.CultureInvariant) ||
-            !Version.TryParse(release.tag_name.Substring(1), out offered)) throw InvalidRelease();
-        offered = new Version(offered.Major, offered.Minor, offered.Build, 0);
+        if (release == null) throw InvalidRelease();
+        Version offered = ParseTag(release.tag_name);
         if (release.draft || release.prerelease || offered.CompareTo(installed) <= 0) return null;
 
         var assets = (release.assets ?? new GithubAsset[0]).Where(a => a != null && a.name == AssetName).Take(2).ToArray();
@@ -68,6 +148,14 @@ internal sealed class ReleaseUpdate
         return new ReleaseUpdate(offered, new Uri(expectedUrl), asset.size, asset.digest.Substring(7));
     }
 
+    private static Version ParseTag(string tag)
+    {
+        Version offered;
+        if (tag == null || !Regex.IsMatch(tag, @"\Av[0-9]+\.[0-9]+\.[0-9]+\z", RegexOptions.CultureInvariant) ||
+            !Version.TryParse(tag.Substring(1), out offered)) throw InvalidRelease();
+        return new Version(offered.Major, offered.Minor, offered.Build, 0);
+    }
+
     internal async Task<string> Download(string proxy, CancellationToken token)
     {
         string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -77,7 +165,8 @@ internal sealed class ReleaseUpdate
         try
         {
             using (var output = new FileStream(file, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
-                await Transfer(DownloadUri, proxy, output, size, false, TimeSpan.FromMinutes(5), token).ConfigureAwait(false);
+                await Transfer(DownloadUri, proxy, output, size ?? MaxInstaller, "application/octet-stream", true,
+                    TimeSpan.FromMinutes(5), token).ConfigureAwait(false);
             Verify(file);
             token.ThrowIfCancellationRequested();
             return file;
@@ -101,7 +190,7 @@ internal sealed class ReleaseUpdate
     {
         using (var hash = SHA256.Create())
         {
-            if (stream.Length != size ||
+            if (stream.Length <= 0 || stream.Length > MaxInstaller || size.HasValue && stream.Length != size.Value ||
                 !String.Equals(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", ""), digest, StringComparison.OrdinalIgnoreCase))
                 throw new ProxyFailure("Контрольная сумма установщика не совпала. Попробуйте загрузить обновление снова.");
         }
@@ -120,8 +209,24 @@ internal sealed class ReleaseUpdate
         }
     }
 
-    private static async Task Transfer(Uri location, string proxy, Stream output, long limit, bool metadata,
-        TimeSpan duration, CancellationToken token)
+    private static HttpWebRequest CreateRequest(Uri location, string proxy, string accept)
+    {
+        var request = (HttpWebRequest)WebRequest.Create(location);
+        request.UserAgent = "SG-VPN/" + InstalledVersion.ToString(3);
+        request.Accept = accept;
+        request.AllowAutoRedirect = false;
+        request.Proxy = proxy == null ? null : new WebProxy(proxy);
+        return request;
+    }
+
+    private static bool IsRedirect(HttpStatusCode status)
+    {
+        return status == HttpStatusCode.MovedPermanently || status == HttpStatusCode.Found ||
+            status == HttpStatusCode.SeeOther || status == HttpStatusCode.TemporaryRedirect || (int)status == 308;
+    }
+
+    private static async Task Transfer(Uri location, string proxy, Stream output, long limit, string accept,
+        bool allowDownloadRedirect, TimeSpan duration, CancellationToken token)
     {
         using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
@@ -129,19 +234,14 @@ internal sealed class ReleaseUpdate
             for (int redirects = 0; redirects <= 4; redirects++)
             {
                 deadline.Token.ThrowIfCancellationRequested();
-                var request = (HttpWebRequest)WebRequest.Create(location);
-                request.UserAgent = "SG-VPN/" + InstalledVersion.ToString(3);
-                request.Accept = metadata ? "application/vnd.github+json" : "application/octet-stream";
-                request.AllowAutoRedirect = false;
-                request.Proxy = proxy == null ? null : new WebProxy(proxy);
+                var request = CreateRequest(location, proxy, accept);
                 using (deadline.Token.Register(request.Abort))
                 using (var response = (HttpWebResponse)await request.GetResponseAsync().ConfigureAwait(false))
                 {
-                    int status = (int)response.StatusCode;
-                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+                    if (IsRedirect(response.StatusCode))
                     {
                         Uri next;
-                        if (metadata || !Uri.TryCreate(location, response.Headers[HttpResponseHeader.Location], out next) ||
+                        if (!allowDownloadRedirect || !Uri.TryCreate(location, response.Headers[HttpResponseHeader.Location], out next) ||
                             !IsDownloadRedirect(next)) throw InvalidRelease();
                         location = next;
                         continue;

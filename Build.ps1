@@ -11,7 +11,7 @@ $manifest = Join-Path $PSScriptRoot 'src\SGVpn.manifest'
 $wpf = Join-Path (Split-Path -Parent $compiler) 'WPF'
 $baseFlags = @('/nologo', '/platform:x64', '/optimize+', '/warnaserror+', '/codepage:65001', '/utf8output',
     '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll',
-    '/r:System.Web.Extensions.dll', "/r:$wpf\WindowsBase.dll", "/r:$wpf\UIAutomationClient.dll",
+    '/r:System.Web.Extensions.dll', '/r:System.Security.dll', "/r:$wpf\WindowsBase.dll", "/r:$wpf\UIAutomationClient.dll",
     "/r:$wpf\UIAutomationTypes.dll")
 
 $helper = Join-Path $build 'SgVpnIcon.exe'

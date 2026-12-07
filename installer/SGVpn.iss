@@ -33,7 +33,9 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 [Files]
 Source: "{#PayloadDir}\SGVpn.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\engine\SGVpnTun.exe"; DestDir: "{app}\engine"; Flags: ignoreversion
+Source: "{#PayloadDir}\engine\SGVpnAwg.exe"; DestDir: "{app}\engine"; Flags: ignoreversion
 Source: "{#PayloadDir}\engine\LICENSE"; DestDir: "{app}\engine"; Flags: ignoreversion
+Source: "{#PayloadDir}\engine\Mihomo-LICENSE"; DestDir: "{app}\engine"; Flags: ignoreversion
 Source: "ThirdParty.txt"; DestDir: "{app}\engine"; Flags: ignoreversion
 Source: "FirstRun.txt"; DestDir: "{app}"; DestName: "Начало работы.txt"; Flags: ignoreversion
 

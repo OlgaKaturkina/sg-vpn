@@ -27,10 +27,13 @@ internal sealed class SystemTunnel : IDisposable
     private readonly TunRoutes routes = new TunRoutes();
     private readonly BrowserSession job = new BrowserSession();
     private Process engine;
+    private Process carrier;
     private TunSessionGuard guard;
     internal int AmneziaPort { get; private set; }
-    internal bool Running { get { return engine != null && !engine.HasExited; } }
+    internal bool Embedded { get; private set; }
+    internal bool Running { get { return engine != null && !engine.HasExited && (!Embedded || carrier != null && !carrier.HasExited); } }
     internal int? EngineExitCode { get { return engine != null && engine.HasExited ? (int?)engine.ExitCode : null; } }
+    internal int? CarrierExitCode { get { return carrier != null && carrier.HasExited ? (int?)carrier.ExitCode : null; } }
 
     internal static bool IsAdministrator()
     {
@@ -44,13 +47,19 @@ internal sealed class SystemTunnel : IDisposable
 
     internal static bool VerifyEngine(string path)
     {
+        return HasHash(path, EngineHash);
+    }
+
+    internal static bool HasHash(string path, string hash)
+    {
         if (!File.Exists(path)) return false;
         using (var stream = File.OpenRead(path))
         using (var sha = SHA256.Create())
-            return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "") == EngineHash;
+            return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "") == hash;
     }
 
-    internal static SystemTunnel Start(NetworkCredential credentials, CancellationToken token, string[] excludedSites, ConnectionLog log)
+    internal static SystemTunnel Start(NetworkCredential credentials, CancellationToken token, string[] excludedSites, ConnectionLog log,
+        EmbeddedAmnezia profile = null)
     {
         log.Step("Права администратора и компонент SGVpnTun");
         if (!IsAdministrator()) throw new ProxyFailure("Для системного режима нужны права администратора Windows.");
@@ -58,44 +67,66 @@ internal sealed class SystemTunnel : IDisposable
         TunRoutes.CheckLayout();
         TunSessionGuard.CheckLayout();
         log.Step("Проверка исходного маршрута Windows");
-        EnsureNoCompetingDefault(true);
-        var session = new SystemTunnel();
+        EnsureNoCompetingDefault(profile == null);
+        var session = new SystemTunnel { Embedded = profile != null };
         try
         {
-            log.Step("Запуск локального прокси Amnezia");
-            session.AmneziaPort = AmneziaProxy.Ensure(token);
-            log.Record("Amnezia сообщает локальный порт " + session.AmneziaPort + ".");
-            log.Step("Ожидание освобождения маршрута Windows");
-            WaitForDefaultRoute(token);
-            log.Step("Проверка владельца локального прокси Amnezia");
-            var service = Owner(session.AmneziaPort);
+            int service = 0;
+            if (!session.Embedded)
+            {
+                log.Step("Запуск локального прокси Amnezia");
+                session.AmneziaPort = AmneziaProxy.Ensure(token);
+                log.Record("Amnezia сообщает локальный порт " + session.AmneziaPort + ".");
+                log.Step("Ожидание освобождения маршрута Windows");
+                WaitForDefaultRoute(token);
+                log.Step("Проверка владельца локального прокси Amnezia");
+                service = Owner(session.AmneziaPort);
+            }
             token.ThrowIfCancellationRequested();
             log.Step("Подготовка адаптера TUN и исключений");
             var directNetwork = InternetInterface("1.1.1.1");
             if (directNetwork == null)
                 throw new ProxyFailure("Windows не определила сетевой адаптер для исключений сайтов.");
+
+            IPAddress peer = null;
+            NetworkCredential carrierLogin = null;
+            if (session.Embedded)
+            {
+                log.Step(profile.UsesUdp ? "Запуск встроенного AmneziaWG" : "Запуск встроенного VLESS Reality");
+                peer = profile.ResolvePeer();
+                token.ThrowIfCancellationRequested();
+                var carrierNetwork = InternetInterface(peer.ToString());
+                if (carrierNetwork == null || carrierNetwork.Id != directNetwork.Id)
+                    throw new ProxyFailure("До входного сервера нужен прямой маршрут через основной сетевой адаптер.");
+                session.AmneziaPort = FreePort(0);
+                carrierLogin = new NetworkCredential("sg", Guid.NewGuid().ToString("N"));
+                string carrierConfig = profile.MakeConfig(peer, directNetwork.Name, session.AmneziaPort, carrierLogin, credentials);
+                session.carrier = EmbeddedAmnezia.Launch(session.job, session.AmneziaPort, carrierConfig, token);
+            }
+
             int mixedPort = FreePort();
             string adapterName = "SG VPN TUN " + Guid.NewGuid().ToString("N").Substring(0, 8);
             session.engine = Launch(session.job, EnginePath, "run",
                 Config(credentials, session.AmneziaPort, mixedPort, adapterName, excludedSites,
-                    directNetwork.Name, SiteExclusions.CachePath), token);
+                    directNetwork.Name, SiteExclusions.CachePath, carrierLogin), token);
             session.WaitFor(mixedPort, adapterName, token);
             log.Step("Проверка TCP и внешнего IP через Amnezia и IPRoyal");
             log.Record("Маршрут проверки: SGVpnTun 127.0.0.1:" + mixedPort + ", Amnezia 127.0.0.1:" +
                 session.AmneziaPort + ", IPRoyal SOCKS5 порт " + SocksPort + ".");
             try
             {
-                ConfirmExit(CheckExit("http://127.0.0.1:" + mixedPort, token, log).GetAwaiter().GetResult(), log);
+                ConfirmExit(CheckExit("http://127.0.0.1:" + mixedPort, token, log, session.Embedded).GetAwaiter().GetResult(), log);
             }
             catch (ProxyFailure error)
             {
-                if (error.InnerException != null && !token.IsCancellationRequested)
+                if (!session.Embedded && error.InnerException != null && !token.IsCancellationRequested)
                     DiagnoseStartupChain(session.AmneziaPort, IPAddress.Parse(HttpRelay.UpstreamAddress), SocksPort,
                         credentials, log, token, service);
                 throw;
             }
-            log.Step("Проверка UDP через локальный прокси Amnezia");
-            IPAddress[] peers = ConfirmAmneziaUdp(mixedPort, service, token);
+            log.Step("Проверка UDP через Amnezia и IPRoyal");
+            ConfirmStartupUdp(mixedPort, token);
+            IPAddress[] peers = session.Embedded ? new[] { peer } : CarrierPeers(service);
             log.Step("Настройка сетевого адаптера SG VPN");
             var adapter = FindAdapter(adapterName);
             if (adapter == null) throw new ProxyFailure("Адаптер SG VPN исчез до установки маршрутов.");
@@ -108,11 +139,13 @@ internal sealed class SystemTunnel : IDisposable
             int direct6 = !directNetwork.Supports(NetworkInterfaceComponent.IPv6) ? 0 :
                 directProperties.GetIPv6Properties().Index;
             log.Step("Включение Kill Switch");
-            session.guard = new TunSessionGuard(i4, i6, AmneziaServicePath, EnginePath, session.AmneziaPort, peers, direct4, direct6);
+            session.guard = new TunSessionGuard(i4, i6, session.Embedded ? EmbeddedAmnezia.EnginePath : AmneziaServicePath,
+                EnginePath, session.AmneziaPort, peers, direct4, direct6, session.Embedded ? profile.Port : 0,
+                session.Embedded && profile.UsesUdp);
             log.Step("Установка маршрутов Windows");
             session.routes.Install(i4, i6, peers);
             log.Step("Проверка системного выхода TCP через Сингапур");
-            ConfirmExit(CheckExit(null, token, log).GetAwaiter().GetResult(), log);
+            ConfirmExit(CheckExit(null, token, log, session.Embedded).GetAwaiter().GetResult(), log);
             log.Step("Проверка системного выхода UDP через Сингапур");
             ConfirmRoutedUdp(token);
             token.ThrowIfCancellationRequested();
@@ -154,7 +187,8 @@ internal sealed class SystemTunnel : IDisposable
     }
 
     internal static string Config(NetworkCredential credential, int amneziaPort, int checkPort, string adapter,
-        string[] excludedSites = null, string directInterface = null, string siteCache = null)
+        string[] excludedSites = null, string directInterface = null, string siteCache = null,
+        NetworkCredential carrierLogin = null)
     {
         var inbounds = new List<object>();
         if (checkPort != 0)
@@ -171,12 +205,16 @@ internal sealed class SystemTunnel : IDisposable
         var dnsRules = new List<object>();
         var routeRules = new List<object> { new { inbound = "sg-system", port = 53,
             ip_cidr = new[] { TunRoutes.Gateway4 + "/32", TunRoutes.Gateway6 + "/128" }, action = "hijack-dns" } };
-        var outbounds = new List<object>
+        var outbounds = new List<object>();
+        if (carrierLogin != null)
+            outbounds.Add(new { type = "socks", tag = "sg", version = "5", server = "127.0.0.1", server_port = amneziaPort,
+                username = carrierLogin.UserName, password = carrierLogin.Password });
+        else
         {
-            new { type = "socks", tag = "sg", version = "5", server = HttpRelay.UpstreamAddress, server_port = SocksPort,
-                username = credential.UserName, password = credential.Password, detour = "amnezia" },
-            new { type = "socks", tag = "amnezia", version = "5", server = "127.0.0.1", server_port = amneziaPort }
-        };
+            outbounds.Add(new { type = "socks", tag = "sg", version = "5", server = HttpRelay.UpstreamAddress, server_port = SocksPort,
+                username = credential.UserName, password = credential.Password, detour = "amnezia" });
+            outbounds.Add(new { type = "socks", tag = "amnezia", version = "5", server = "127.0.0.1", server_port = amneziaPort });
+        }
         if (siteCache != null || directInterface != null)
         {
             // Keep IPs distinct even when two sites share the same public server.
@@ -311,12 +349,14 @@ internal sealed class SystemTunnel : IDisposable
             n.GetIPProperties().UnicastAddresses.Any(a => a.Address.ToString() == TunRoutes.Address6));
     }
 
-    internal static async Task<ExitInfo> CheckExit(string proxy, CancellationToken token, ConnectionLog log = null)
+    internal static async Task<ExitInfo> CheckExit(string proxy, CancellationToken token, ConnectionLog log = null,
+        bool embedded = false)
     {
         var clock = Stopwatch.StartNew();
         string phase = "ожидание HTTPS-ответа";
-        if (log != null) log.Record("HTTPS-проверка Cloudflare " + CheckAddress + ":443, тайм-аут 10 с.");
-        var request = (HttpWebRequest)WebRequest.Create("https://" + CheckAddress + "/cdn-cgi/trace?sg=" + Guid.NewGuid().ToString("N"));
+        string host = embedded ? HttpRelay.CheckHost : CheckAddress;
+        if (log != null) log.Record("HTTPS-проверка Cloudflare " + host + ":443, тайм-аут 10 с.");
+        var request = (HttpWebRequest)WebRequest.Create("https://" + host + "/cdn-cgi/trace?sg=" + Guid.NewGuid().ToString("N"));
         request.Proxy = proxy == null ? null : new WebProxy(proxy);
         request.AllowAutoRedirect = request.KeepAlive = false;
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
@@ -481,7 +521,7 @@ internal sealed class SystemTunnel : IDisposable
         }
     }
 
-    private static IPAddress[] ConfirmAmneziaUdp(int port, int service, CancellationToken token)
+    private static void ConfirmStartupUdp(int port, CancellationToken token)
     {
         try
         {
@@ -508,19 +548,23 @@ internal sealed class SystemTunnel : IDisposable
                 if (packet.Length < 22 || !packet.Take(10).SequenceEqual(query.Take(10)) ||
                     !IpAnswer(packet.Skip(10).ToArray(), IPAddress.Parse(HttpRelay.UpstreamAddress)))
                     throw new IOException();
-                var peers = TcpRows(false).Concat(TcpRows(true)).Where(r => r.State == 5 && r.Pid == service &&
-                    !IPAddress.IsLoopback(r.Remote) && !r.Remote.Equals(IPAddress.Any) && !r.Remote.Equals(IPAddress.IPv6Any))
-                    .Select(r => r.Remote).Distinct().ToArray();
-                if (peers.Length == 0) throw new ProxyFailure("Не удалось определить адрес соединения Amnezia для маршрутизации TUN.");
-                return peers;
             }
         }
         catch (Exception error)
         {
             if (!(error is IOException || error is SocketException || error is ObjectDisposedException)) throw;
             token.ThrowIfCancellationRequested();
-            throw new ProxyFailure("UDP через локальный прокси Amnezia не подтверждён. Системные маршруты не включены.", error);
+            throw new ProxyFailure("UDP через Amnezia и IPRoyal не подтверждён. Системные маршруты не включены.", error);
         }
+    }
+
+    private static IPAddress[] CarrierPeers(int service)
+    {
+        var peers = TcpRows(false).Concat(TcpRows(true)).Where(r => r.State == 5 && r.Pid == service &&
+            !IPAddress.IsLoopback(r.Remote) && !r.Remote.Equals(IPAddress.Any) && !r.Remote.Equals(IPAddress.IPv6Any))
+            .Select(r => r.Remote).Distinct().ToArray();
+        if (peers.Length == 0) throw new ProxyFailure("Не удалось определить адрес соединения Amnezia для маршрутизации TUN.");
+        return peers;
     }
 
     private static void ConfirmRoutedUdp(CancellationToken token)
@@ -609,9 +653,9 @@ internal sealed class SystemTunnel : IDisposable
         return 0;
     }
 
-    private static int FreePort()
+    internal static int FreePort(int preferred = 18792)
     {
-        var socket = new TcpListener(IPAddress.Loopback, 18792);
+        var socket = new TcpListener(IPAddress.Loopback, preferred);
         try { socket.Start(); return ((IPEndPoint)socket.LocalEndpoint).Port; }
         catch (SocketException) { socket = new TcpListener(IPAddress.Loopback, 0); socket.Start(); return ((IPEndPoint)socket.LocalEndpoint).Port; }
         finally { socket.Stop(); }
@@ -635,6 +679,7 @@ internal sealed class SystemTunnel : IDisposable
         routes.Dispose();
         job.Dispose();
         if (engine != null) { engine.Dispose(); engine = null; }
+        if (carrier != null) { carrier.Dispose(); carrier = null; }
         if (guard != null) { guard.Dispose(); guard = null; }
     }
 

@@ -16,8 +16,8 @@ internal sealed class TunSessionGuard : IDisposable
     private const uint Permit = 0x1002, Block = 0x1001;
     private IntPtr engine;
 
-    internal TunSessionGuard(int index4, int index6, string amneziaService, string tunnelEngine, int proxyPort,
-        IEnumerable<IPAddress> carrierPeers, int direct4, int direct6)
+    internal TunSessionGuard(int index4, int index6, string carrierEngine, string tunnelEngine, int proxyPort,
+        IEnumerable<IPAddress> carrierPeers, int direct4, int direct6, int embeddedPort = 0, bool carrierUsesUdp = true)
     {
         CheckLayout();
         var session = new Session { Flags = 1, Timeout = 4500, Display = new Display { Name = "SG VPN Kill Switch session" } };
@@ -29,7 +29,7 @@ internal sealed class TunSessionGuard : IDisposable
             Check(FwpmSubLayerAdd0(engine, ref sublayer, IntPtr.Zero));
             using (var buffers = new RuleBuffers())
             {
-                var carrier = buffers.Process(amneziaService);
+                var carrier = buffers.Process(carrierEngine);
                 var tunnel = buffers.Process(tunnelEngine);
                 Add(sublayer.Key, Connect4, "TUN IPv4", Permit, 15, Number(InterfaceIndex, 3, index4));
                 Add(sublayer.Key, Connect6, "TUN IPv6", Permit, 15, Number(InterfaceIndex, 3, index6));
@@ -42,8 +42,14 @@ internal sealed class TunSessionGuard : IDisposable
                 foreach (IPAddress peer in carrierPeers)
                 {
                     bool v6 = peer.GetAddressBytes().Length == 16;
-                    Add(sublayer.Key, v6 ? Connect6 : Connect4, "Amnezia transport", Permit, 14,
-                        carrier, buffers.Network(peer + (v6 ? "/128" : "/32")), Number(Protocol, 1, 6));
+                    var address = buffers.Network(peer + (v6 ? "/128" : "/32"));
+                    if (embeddedPort == 0)
+                        Add(sublayer.Key, v6 ? Connect6 : Connect4, "Amnezia transport", Permit, 14,
+                            carrier, address, Number(Protocol, 1, 6));
+                    else
+                        Add(sublayer.Key, v6 ? Connect6 : Connect4, "Встроенный туннель SG VPN", Permit, 14,
+                            carrier, address, Number(Protocol, 1, carrierUsesUdp ? 17 : 6), Number(RemotePort, 2, embeddedPort),
+                            Number(InterfaceIndex, 3, v6 ? direct6 : direct4));
                 }
 
                 foreach (var family in new[] { Connect4, Connect6 })

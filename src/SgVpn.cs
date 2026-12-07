@@ -8,6 +8,8 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -16,7 +18,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.2.14.0")]
+[assembly: AssemblyFileVersion("1.2.17.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -25,10 +27,17 @@ internal sealed class SgWindow : Form
     private static readonly Color Ink = SgColors.Ink;
     private static readonly Color Muted = SgColors.Muted;
     private readonly Label state, detail, exit, endpoint, notice;
-    private readonly SoftButton toggle, releaseLock, openBrowser, check, editCredentials;
+    private readonly SoftButton toggle, releaseLock, openBrowser, check, editCredentials, importTransport;
     private readonly SoftButton closeApp;
     private readonly SoftButton checkAntigravity, updateButton;
     private readonly ComboBox browserChoice, mode;
+    private readonly ComboBox countryChoice, protocolChoice;
+    private readonly Panel browserPanel, transportPanel;
+    private readonly Label transportHint;
+    private readonly TransportProfileStore profileStore = new TransportProfileStore();
+    private TransportCatalog catalog;
+    private string profileError;
+    private bool fillingProfiles;
     private readonly Label upstream;
     private readonly System.Windows.Forms.Timer monitor;
     private readonly NotifyIcon trayIcon;
@@ -54,9 +63,10 @@ internal sealed class SgWindow : Form
     private bool checkingCarrier;
     private int exitFailures;
 
-    private bool SystemMode { get { return mode.SelectedIndex == 1; } }
+    private bool SystemMode { get { return mode.SelectedIndex > 0; } }
+    private bool EmbeddedMode { get { return mode.SelectedIndex == 1; } }
 
-    internal SgWindow(bool connectSystem = false, bool connectHttp = false)
+    internal SgWindow(bool connectSystem = false, bool connectHttp = false, bool legacy = false)
     {
         Text = "SG VPN";
         ClientSize = new Size(774, 610);
@@ -114,24 +124,41 @@ internal sealed class SgWindow : Form
         var modeLabel = Label(this, "Режим", 296, 92, 109, 30);
         modeLabel.ForeColor = Muted;
         mode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Режим подключения" };
-        mode.Items.AddRange(new object[] { "Браузер и HTTP-прокси", "Все приложения через Amnezia" });
+        mode.Items.AddRange(new object[] { "Браузер и HTTP-прокси", "Все приложения · встроенный туннель", "Все приложения · прокси AmneziaVPN" });
         Add(this, mode, 410, 86, 332, 35);
         upstream = Label(this, "", 296, 128, 444, 28);
         upstream.ForeColor = Muted;
-        editCredentials = Button(this, "Учётные данные IPRoyal", "settings", 296, 157, 446, 42, false);
+        editCredentials = Button(this, "Учётные данные IPRoyal", "settings", 296, 157, 245, 42, false);
         editCredentials.Click += delegate { EditCredentials(); };
+        importTransport = Button(this, "Импорт профиля", null, 553, 157, 189, 42, false);
+        importTransport.Click += delegate { ImportTransport(); };
 
         Separator(218);
-        Section("Браузер", 236);
-        Label(this, "Отдельный профиль доступен в режиме HTTP-прокси.", 296, 271, 446, 30).ForeColor = Muted;
+        browserPanel = new Panel();
+        transportPanel = new Panel();
+        Add(this, browserPanel, 296, 234, 446, 112);
+        Add(this, transportPanel, 296, 234, 446, 112);
+        Label(browserPanel, "Браузер", 0, 2, 446, 30).Font = new Font("Segoe UI", 13, FontStyle.Bold);
+        Label(browserPanel, "Отдельный профиль доступен в режиме HTTP-прокси.", 0, 37, 446, 29).ForeColor = Muted;
         browserChoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Браузер SG VPN" };
-        Add(this, browserChoice, 296, 312, 151, 35);
+        Add(browserPanel, browserChoice, 0, 78, 151, 29);
         if (BrowserSession.Find(true) != null) browserChoice.Items.Add("Microsoft Edge");
         if (BrowserSession.Find(false) != null) browserChoice.Items.Add("Google Chrome");
         if (browserChoice.Items.Count > 0) browserChoice.SelectedIndex = 0;
-        openBrowser = Button(this, "Открыть браузер", "network", 460, 304, 282, 42, false);
+        openBrowser = Button(browserPanel, "Открыть браузер", "network", 164, 70, 282, 42, false);
         openBrowser.Click += delegate { OpenBrowser(); };
         browserChoice.SelectedIndexChanged += delegate { RefreshControls(); };
+
+        Label(transportPanel, "Страна входа", 0, 3, 248, 27);
+        Label(transportPanel, "Протокол", 260, 3, 186, 27);
+        countryChoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Страна входного туннеля" };
+        protocolChoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Протокол входного туннеля" };
+        Add(transportPanel, countryChoice, 0, 34, 248, 33);
+        Add(transportPanel, protocolChoice, 260, 34, 186, 33);
+        transportHint = Label(transportPanel, "", 0, 70, 446, 39);
+        transportHint.ForeColor = Muted;
+        countryChoice.SelectedIndexChanged += delegate { if (!fillingProfiles) FillProtocols(null); };
+        protocolChoice.SelectedIndexChanged += delegate { if (!fillingProfiles) UpdateTransportHint(); };
 
         Separator(363);
         Section("Внешний IP", 382);
@@ -147,8 +174,9 @@ internal sealed class SgWindow : Form
         checkAntigravity = Button(this, "Проверить DNS и Antigravity", "network", 296, 553, 446, 40, false);
         checkAntigravity.Click += ShowAntigravityDiagnostics;
 
+        LoadTransportProfiles();
         mode.SelectedIndexChanged += delegate { PresentMode(); };
-        mode.SelectedIndex = connectHttp ? 0 : 1;
+        mode.SelectedIndex = connectHttp ? 0 : legacy ? 2 : 1;
         monitor = new System.Windows.Forms.Timer { Interval = 2000 };
         monitor.Tick += async delegate
         {
@@ -157,8 +185,9 @@ internal sealed class SgWindow : Form
             if (!current.Running)
             {
                 int? code = current.EngineExitCode;
-                ShowOutage(code.HasValue ? "Компонент SGVpnTun завершился с кодом " + code.Value + "." :
-                    "Адаптер SG VPN остановился.");
+                int? carrierCode = current.CarrierExitCode;
+                ShowOutage(carrierCode.HasValue ? "Ядро встроенного туннеля завершилось с кодом " + carrierCode.Value + "." :
+                    code.HasValue ? "Компонент SGVpnTun завершился с кодом " + code.Value + "." : "Адаптер SG VPN остановился.");
                 return;
             }
             if (DateTime.UtcNow < nextCarrierCheck) return;
@@ -166,19 +195,22 @@ internal sealed class SgWindow : Form
             checkingCarrier = true;
             try
             {
-                int? port = await Task.Run(() =>
+                if (!current.Embedded)
                 {
-                    try { return AmneziaProxy.ReportedPort(CancellationToken.None); }
-                    catch (Win32Exception) { return null; }
-                    catch (IOException) { return null; }
-                });
-                if (tunnel != current) return;
-                if (port != current.AmneziaPort)
-                {
-                    ShowOutage(!port.HasValue ? "Локальный API Amnezia не ответил." :
-                        port.Value == 0 ? "Amnezia сообщает, что локальный прокси остановлен." :
-                        "Локальный прокси Amnezia сменил порт с " + current.AmneziaPort + " на " + port.Value + ".");
-                    return;
+                    int? port = await Task.Run(() =>
+                    {
+                        try { return AmneziaProxy.ReportedPort(CancellationToken.None); }
+                        catch (Win32Exception) { return null; }
+                        catch (IOException) { return null; }
+                    });
+                    if (tunnel != current) return;
+                    if (port != current.AmneziaPort)
+                    {
+                        ShowOutage(!port.HasValue ? "Локальный API Amnezia не ответил." :
+                            port.Value == 0 ? "Amnezia сообщает, что локальный прокси остановлен." :
+                            "Локальный прокси Amnezia сменил порт с " + current.AmneziaPort + " на " + port.Value + ".");
+                        return;
+                    }
                 }
                 if (pending == null && DateTime.UtcNow >= nextExitCheck)
                 {
@@ -247,18 +279,24 @@ internal sealed class SgWindow : Form
         updateOperation = operation;
         updateButton.Text = "Проверяем обновления…";
         RefreshControls();
+        var log = new ConnectionLog("Обновление");
         try
         {
-            availableUpdate = await ReleaseUpdate.Check(UpdateProxy(), operation.Token);
+            availableUpdate = await ReleaseUpdate.Check(UpdateProxy(), operation.Token, log: log);
+            log.Record(availableUpdate == null ? "Новых версий нет." :
+                "Доступна версия " + availableUpdate.Version.ToString(3) + ".");
             if (!closing && !exitRequested && manual && availableUpdate == null)
                 ShowUpdateMessage("Установлена актуальная версия " + ReleaseUpdate.InstalledVersion.ToString(3) + ".");
         }
         catch (Exception error)
         {
             if (!IsUpdateError(error)) throw;
-            if (!closing && !exitRequested && manual)
-                ShowUpdateMessage(error is ProxyFailure ? error.Message :
-                    "Не удалось проверить обновления. Проверьте доступ к GitHub и повторите попытку.");
+            if (!operation.IsCancellationRequested)
+            {
+                log.Fail("Проверка обновлений остановилась на этом этапе.", error);
+                if (!closing && !exitRequested && manual)
+                    ShowUpdateMessage(UpdateErrorMessage("Не удалось проверить обновления.", error));
+            }
         }
         finally { FinishUpdateOperation(operation); }
     }
@@ -276,14 +314,23 @@ internal sealed class SgWindow : Form
         updateOperation = operation;
         updateButton.Text = "Скачиваем обновление…";
         RefreshControls();
+        var log = new ConnectionLog("Обновление");
+        log.Step("Загрузка и проверка установщика " + release.Version.ToString(3));
         string file = null;
-        try { file = await release.Download(UpdateProxy(), operation.Token); }
+        try
+        {
+            file = await release.Download(UpdateProxy(), operation.Token);
+            log.Record("Установщик скачан и проверен.");
+        }
         catch (Exception error)
         {
             if (!IsUpdateError(error)) throw;
-            if (!closing && !exitRequested)
-                ShowUpdateMessage(error is ProxyFailure ? error.Message :
-                    "Не удалось скачать установщик. Проверьте доступ к GitHub и повторите попытку.");
+            if (!operation.IsCancellationRequested)
+            {
+                log.Fail("Установщик не готов к запуску.", error);
+                if (!closing && !exitRequested)
+                    ShowUpdateMessage(UpdateErrorMessage("Не удалось скачать установщик.", error));
+            }
         }
         finally { FinishUpdateOperation(operation); }
 
@@ -309,6 +356,21 @@ internal sealed class SgWindow : Form
     {
         return error is ProxyFailure || error is WebException || error is IOException ||
             error is UnauthorizedAccessException || error is OperationCanceledException;
+    }
+
+    private static string UpdateErrorMessage(string summary, Exception error)
+    {
+        if (error is ProxyFailure) return error.Message;
+        var web = error as WebException;
+        var response = web == null ? null : web.Response as HttpWebResponse;
+        if (response != null) return summary + " GitHub ответил HTTP " + (int)response.StatusCode + ".";
+        if (web != null && (web.Status == WebExceptionStatus.NameResolutionFailure ||
+            web.Status == WebExceptionStatus.ProxyNameResolutionFailure))
+            return summary + " Windows не удалось определить адрес GitHub или прокси.";
+        if (error is OperationCanceledException || web != null &&
+            (web.Status == WebExceptionStatus.Timeout || web.Status == WebExceptionStatus.RequestCanceled))
+            return summary + " Истекло время ожидания.";
+        return summary + " Подробности сохранены в журнале SG VPN.";
     }
 
     private void ShowUpdateMessage(string message)
@@ -343,11 +405,14 @@ internal sealed class SgWindow : Form
 
     private void PresentMode()
     {
-        upstream.Text = SystemMode ? "Amnezia Premium → IPRoyal SOCKS5" :
+        upstream.Text = EmbeddedMode ? "Входной туннель → IPRoyal SOCKS5" :
+            SystemMode ? "Локальный прокси AmneziaVPN → IPRoyal SOCKS5" :
             Credentials.Profile == null ? "HTTP-прокси IPRoyal" :
             "HTTP-прокси  " + HttpRelay.UpstreamAddress + ":" + HttpRelay.UpstreamPort;
         notice.Text = SystemMode ? "Системный режим может запросить права администратора Windows." : "";
-        SetStatus("Отключено", SystemMode ? "При подключении SG VPN запустит локальный прокси Amnezia Premium." :
+        SetStatus("Отключено", EmbeddedMode
+            ? (SelectedTransport() == null ? "Импортируйте профиль для первого подключения." : "Выберите страну и протокол, затем подключитесь.")
+            : SystemMode ? "При подключении SG VPN запустит локальный прокси Amnezia Premium." :
             "Подключите прокси для браузера и приложений с настройкой HTTP-прокси.");
         RefreshControls();
     }
@@ -405,6 +470,102 @@ internal sealed class SgWindow : Form
         SetStatus("Отключено", "Учётные данные сохранены. Можно подключиться.");
     }
 
+    private void LoadTransportProfiles()
+    {
+        try
+        {
+            catalog = profileStore.Read();
+            profileError = null;
+        }
+        catch (ProxyFailure error) { profileError = error.Message; }
+        catch (IOException) { profileError = "Не удалось прочитать защищённые профили."; }
+        catch (UnauthorizedAccessException) { profileError = "Нет доступа к защищённым профилям."; }
+        if (catalog == null) catalog = new TransportCatalog();
+        FillTransportChoices(catalog.Selected());
+    }
+
+    private void FillTransportChoices(TransportProfile selected)
+    {
+        fillingProfiles = true;
+        try
+        {
+            countryChoice.Items.Clear();
+            countryChoice.Items.AddRange(catalog.Profiles.Select(profile => profile.Country)
+                .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(country => country, StringComparer.CurrentCultureIgnoreCase)
+                .Cast<object>().ToArray());
+            if (selected != null) countryChoice.SelectedIndex = countryChoice.FindStringExact(selected.Country);
+            if (countryChoice.SelectedIndex < 0 && countryChoice.Items.Count != 0) countryChoice.SelectedIndex = 0;
+        }
+        finally { fillingProfiles = false; }
+        FillProtocols(selected == null ? null : selected.Protocol);
+    }
+
+    private void FillProtocols(string preferred)
+    {
+        if (preferred == null) preferred = protocolChoice.SelectedItem as string;
+        string country = countryChoice.SelectedItem as string;
+        fillingProfiles = true;
+        try
+        {
+            protocolChoice.Items.Clear();
+            foreach (string protocol in new[] { TransportProfile.Awg, TransportProfile.Vless })
+                if (catalog.Find(country, protocol) != null) protocolChoice.Items.Add(protocol);
+            if (preferred != null) protocolChoice.SelectedItem = preferred;
+            if (protocolChoice.SelectedIndex < 0 && protocolChoice.Items.Count != 0) protocolChoice.SelectedIndex = 0;
+        }
+        finally { fillingProfiles = false; }
+        UpdateTransportHint();
+        RefreshControls();
+    }
+
+    private TransportProfile SelectedTransport()
+    {
+        return catalog == null ? null : catalog.Find(countryChoice.SelectedItem as string, protocolChoice.SelectedItem as string);
+    }
+
+    private void UpdateTransportHint()
+    {
+        transportHint.Text = profileError ?? (SelectedTransport() == null
+            ? "Добавьте файл AmneziaWG или ссылку VLESS Reality."
+            : "Локацию и протокол можно изменить после отключения.");
+    }
+
+    private bool ImportTransport()
+    {
+        if (profileError != null) LoadTransportProfiles();
+        if (profileError != null) { SetStatus("Ошибка профилей", profileError); return false; }
+        using (var dialog = new TransportProfileDialog(countryChoice.SelectedItem as string))
+        {
+            while (dialog.ShowDialog(this) == DialogResult.OK)
+            {
+                try
+                {
+                    var newCatalog = new TransportCatalog { Profiles = catalog.Profiles.ToList(), SelectedId = catalog.SelectedId };
+                    string name = dialog.CountryName;
+                    string protocol = dialog.ProtocolName;
+                    bool replace = catalog.Find(name, protocol) != null;
+                    var imported = newCatalog.Add(name, protocol, dialog.Configuration);
+                    if (replace && MessageBox.Show(this, "Заменить сохранённый профиль для этой страны и протокола?",
+                        "Замена профиля", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return false;
+                    profileStore.Save(newCatalog);
+                    catalog = newCatalog;
+                    FillTransportChoices(imported);
+                    SetStatus("Отключено", "Профиль сохранён. Можно подключиться.");
+                    return true;
+                }
+                catch (ProxyFailure error) { MessageBox.Show(this, error.Message, "Импорт профиля", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                catch (Exception error)
+                {
+                    if (!(error is IOException || error is UnauthorizedAccessException ||
+                        error is CryptographicException || error is DecoderFallbackException)) throw;
+                    MessageBox.Show(this, "Не удалось прочитать конфигурацию или сохранить защищённый профиль.",
+                        "Импорт профиля", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+        }
+        return false;
+    }
+
     private async void Toggle(object sender, EventArgs args)
     {
         if (relay != null || tunnel != null || pending != null)
@@ -415,6 +576,7 @@ internal sealed class SgWindow : Form
         }
         if (diagnostics != null) diagnostics.Close();
         bool useSystem = SystemMode;
+        bool embedded = EmbeddedMode;
         var log = new ConnectionLog(useSystem ? "Системное подключение" : "HTTP-прокси");
         log.Step("Учётные данные Windows");
         NetworkCredential secrets;
@@ -433,6 +595,25 @@ internal sealed class SgWindow : Form
             ShowFailure("Не удалось прочитать учётные данные из хранилища Windows.", log, error);
             return;
         }
+        TransportProfile carrier = null;
+        if (embedded)
+        {
+            log.Step("Выбор входного профиля");
+            if (SelectedTransport() == null && !ImportTransport()) return;
+            carrier = SelectedTransport();
+            if (carrier == null) return;
+            try
+            {
+                catalog.SelectedId = carrier.Id;
+                profileStore.Save(catalog);
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is UnauthorizedAccessException || error is CryptographicException)) throw;
+                ShowFailure("Не удалось сохранить выбор профиля в Windows.", log, error);
+                return;
+            }
+        }
         string[] excludedSites;
         log.Step("Чтение исключений сайтов");
         try { excludedSites = SiteExclusions.Parse(SiteExclusions.ReadText()); }
@@ -444,7 +625,7 @@ internal sealed class SgWindow : Form
             log.Step("Запрос прав администратора");
             try
             {
-                using (Process.Start(new ProcessStartInfo(Application.ExecutablePath, "--connect-system")
+                using (Process.Start(new ProcessStartInfo(Application.ExecutablePath, embedded ? "--connect-system" : "--connect-system-legacy")
                 { UseShellExecute = true, Verb = "runas", WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory })) { }
                 log.Record("Подключение продолжит процесс с правами администратора.");
                 ExitApplication();
@@ -458,17 +639,22 @@ internal sealed class SgWindow : Form
 
         var operation = new CancellationTokenSource();
         pending = operation;
-        SetStatus("Подключение…", useSystem ? "Запускаем Amnezia и проверяем соединение." : "Проверяем доступ к IPRoyal и внешний IP.");
+        SetStatus("Подключение…", embedded ? "Запускаем " + carrier.Protocol + " и проверяем соединение." :
+            useSystem ? "Запускаем локальный прокси AmneziaVPN." : "Проверяем доступ к IPRoyal и внешний IP.");
         RefreshControls();
         try
         {
             ExitInfo result;
             if (useSystem)
             {
-                var started = await Task.Run(() => SystemTunnel.Start(secrets, operation.Token, excludedSites, log));
+                var started = await Task.Run(() =>
+                {
+                    if (embedded) log.Step("Чтение защищённого профиля " + carrier.Protocol);
+                    return SystemTunnel.Start(secrets, operation.Token, excludedSites, log, embedded ? carrier.GetConnection() : null);
+                });
                 if (operation.IsCancellationRequested) { started.Dispose(); operation.Token.ThrowIfCancellationRequested(); }
                 tunnel = started;
-                AmneziaProxy.MinimizeWindow();
+                if (!embedded) AmneziaProxy.MinimizeWindow();
                 result = new ExitInfo(HttpRelay.UpstreamAddress, "SG");
             }
             else
@@ -526,7 +712,7 @@ internal sealed class SgWindow : Form
         try
         {
             bool system = tunnel != null;
-            var result = system ? await SystemTunnel.CheckExit(null, operation.Token, log) : await relay.CheckExit(operation.Token);
+            var result = system ? await SystemTunnel.CheckExit(null, operation.Token, log, tunnel.Embedded) : await relay.CheckExit(operation.Token);
             operation.Token.ThrowIfCancellationRequested();
             if (system) SystemTunnel.ConfirmExit(result, log);
             ShowExit(result);
@@ -553,7 +739,7 @@ internal sealed class SgWindow : Form
     {
         try
         {
-            var result = await SystemTunnel.CheckExit(null, CancellationToken.None);
+            var result = await SystemTunnel.CheckExit(null, CancellationToken.None, null, current.Embedded);
             if (tunnel != current || pending != null) return;
             SystemTunnel.ConfirmExit(result);
             exitFailures = 0;
@@ -592,7 +778,8 @@ internal sealed class SgWindow : Form
             "Откройте браузер SG VPN. При отключении его окна закроются.");
         exit.Text = result.Address + (result.Country == "SG" ? " · Сингапур" : result.Country == null ? "" : " · " + result.Country);
         exit.ForeColor = Ink;
-        endpoint.Text = tunnel != null ? "TUN SG VPN · Amnezia 127.0.0.1:" + tunnel.AmneziaPort :
+        endpoint.Text = tunnel != null ? (tunnel.Embedded ? "TUN SG VPN · " + SelectedTransport().Protocol :
+            "TUN SG VPN · Amnezia 127.0.0.1:" + tunnel.AmneziaPort) :
             "Локальный HTTP-прокси  " + relay.Address;
         notice.Text = tunnel != null ? "Kill Switch включён." :
             result.Country == "SG" ? "Страна по данным Cloudflare." : "Сингапур не подтверждён по данным Cloudflare.";
@@ -698,8 +885,15 @@ internal sealed class SgWindow : Form
         bool busy = pending != null;
         toggle.Text = stopping ? "Остановка…" : active ? "Отключить" : busy ? "Отменить" : "Подключить";
         toggle.Enabled = !stopping;
-        editCredentials.Enabled = !active && !busy;
-        mode.Enabled = !active && !busy;
+        editCredentials.Enabled = !active && !busy && tunnel == null;
+        importTransport.Visible = EmbeddedMode;
+        importTransport.Enabled = !active && !busy && tunnel == null;
+        editCredentials.Width = EmbeddedMode ? 245 : 446;
+        browserPanel.Visible = !EmbeddedMode;
+        transportPanel.Visible = EmbeddedMode;
+        countryChoice.Enabled = !active && !busy && tunnel == null && countryChoice.Items.Count != 0;
+        protocolChoice.Enabled = !active && !busy && tunnel == null && protocolChoice.Items.Count != 0;
+        mode.Enabled = !active && !busy && tunnel == null;
         releaseLock.Enabled = !stopping;
         closeApp.Enabled = !exitRequested;
         checkAntigravity.Enabled = !busy && !exitRequested;
@@ -901,7 +1095,8 @@ internal static class Program
         using (var singleton = new Mutex(false, @"Local\SG VPN Public"))
         {
             bool acquired;
-            bool connectSystem = arguments.Length == 1 && arguments[0] == "--connect-system";
+            bool legacy = arguments.Length == 1 && arguments[0] == "--connect-system-legacy";
+            bool connectSystem = legacy || (arguments.Length == 1 && arguments[0] == "--connect-system");
             bool connectHttp = arguments.Length == 1 && arguments[0] == "--connect-http";
             bool system = connectSystem || (arguments.Length == 1 && arguments[0] == "--system-ui");
             try { acquired = singleton.WaitOne(system ? 8000 : 0); }
@@ -913,7 +1108,7 @@ internal static class Program
             }
             try
             {
-                using (var window = new SgWindow(connectSystem, connectHttp))
+                using (var window = new SgWindow(connectSystem, connectHttp, legacy))
                 {
                     Application.Run(window);
                     update = window.UpdateToInstall;

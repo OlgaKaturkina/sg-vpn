@@ -12,14 +12,7 @@ internal sealed class TunRoutes : IDisposable
 
     internal void Install(int interface4, int interface6, IEnumerable<IPAddress> peers)
     {
-        var excluded = new List<Prefix> {
-            Prefix.Parse("0.0.0.0/8"), Prefix.Parse("10.0.0.0/8"),
-            Prefix.Parse("100.64.0.0/10"), Prefix.Parse("127.0.0.0/8"),
-            Prefix.Parse("169.254.0.0/16"), Prefix.Parse("172.16.0.0/12"),
-            Prefix.Parse("192.168.0.0/16"), Prefix.Parse("224.0.0.0/3")
-        };
-        foreach (IPAddress peer in peers) excluded.Add(new Prefix(peer, peer.GetAddressBytes().Length * 8));
-        foreach (Prefix prefix in PublicRoutes(excluded))
+        foreach (Prefix prefix in SessionPrefixes(peers))
         {
             bool ipv4 = prefix.Bytes.Length == 4;
             var row = new RouteRow();
@@ -35,6 +28,18 @@ internal sealed class TunRoutes : IDisposable
             if (status != 0) throw new Win32Exception((int)status);
             created.Add(row);
         }
+    }
+
+    internal static IEnumerable<Prefix> SessionPrefixes(IEnumerable<IPAddress> peers)
+    {
+        var excluded = new List<Prefix> {
+            Prefix.Parse("0.0.0.0/8"), Prefix.Parse("10.0.0.0/8"),
+            Prefix.Parse("100.64.0.0/10"), Prefix.Parse("127.0.0.0/8"),
+            Prefix.Parse("169.254.0.0/16"), Prefix.Parse("172.16.0.0/12"),
+            Prefix.Parse("192.168.0.0/16"), Prefix.Parse("224.0.0.0/3")
+        };
+        foreach (IPAddress peer in peers) excluded.Add(new Prefix(peer, peer.GetAddressBytes().Length * 8));
+        return PublicRoutes(excluded);
     }
 
     internal static IEnumerable<Prefix> PublicRoutes(IEnumerable<Prefix> exclusions)

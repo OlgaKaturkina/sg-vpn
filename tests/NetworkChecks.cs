@@ -27,7 +27,27 @@ internal static class NetworkChecks
             if (args.Length == 1 && args[0] == "--provider-rejection") { CheckProviderRejection(); return 0; }
             if (args.Length == 1 && args[0] == "--saved-account") { CheckSavedAccount(); return 0; }
             if (args.Length == 1 && args[0] == "--system-profile") { CheckSystemProfile(); return 0; }
+            if (args.Length == 1 && args[0] == "--embedded-amnezia") { CheckEmbeddedAmnezia(); return 0; }
+            if (args.Length == 1 && args[0] == "--embedded-vless") { CheckEmbeddedAmnezia(true); return 0; }
+            if (args.Length == 1 && args[0] == "--transport-profiles") { CheckTransportProfiles(); return 0; }
+            if (args.Length == 2 && args[0] == "--validate-awg-config")
+            {
+                EmbeddedAmnezia.Parse(File.ReadAllText(args[1]));
+                Console.WriteLine("PASS AmneziaWG export parsed");
+                return 0;
+            }
             if (args.Length == 1 && args[0] == "--chain-diagnostics") { CheckStartupChainDiagnostics(); return 0; }
+            if (args.Length == 1 && args[0] == "--update") { CheckReleaseUpdate(); return 0; }
+            if (args.Length == 2 && args[0] == "--check-current-update")
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                var installed = Version.Parse(args[1] + ".0");
+                using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45)))
+                    Assert(ReleaseUpdate.Check(null, timeout.Token, installed).GetAwaiter().GetResult() == null,
+                        "The updater offered a release when the latest public version was already installed.");
+                Console.WriteLine("PASS latest public version is already installed");
+                return 0;
+            }
             if (args.Length == 2 && args[0] == "--published-update")
             {
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
@@ -125,20 +145,48 @@ internal static class NetworkChecks
             !ReleaseUpdate.IsDownloadRedirect(new Uri("http://release-assets.githubusercontent.com/fixture")) &&
             !ReleaseUpdate.IsDownloadRedirect(new Uri("https://release-assets.githubusercontent.com.example.test/fixture")),
             "An update redirect crossed the release download boundary.");
+        string tagPage = "https://github.com/OlgaKaturkina/sg-vpn/releases/tag/" + tag;
+        Assert(ReleaseUpdate.GetPublicTag(new Uri(tagPage)) == tag, "GitHub latest redirect was not recognized.");
+        foreach (string invalid in new[] { tagPage.Replace("github.com", "example.test"), tagPage + "/extra",
+            tagPage + "?value=unexpected" })
+        {
+            bool rejected = false;
+            try { ReleaseUpdate.GetPublicTag(new Uri(invalid)); }
+            catch (ProxyFailure) { rejected = true; }
+            Assert(rejected, "An unrelated or unexpected GitHub latest redirect was accepted.");
+        }
+        string assetRow = "<li><a href=\"" + new Uri(url).AbsolutePath + "\">" + ReleaseUpdate.AssetName +
+            "</a>\n<clipboard-copy value=\"" + digest + "\"></clipboard-copy></li>";
+        string otherRow = assetRow.Replace(ReleaseUpdate.AssetName, "another.exe")
+            .Replace(digest, "sha256:" + new string('0', 64));
+        var publicRelease = ReleaseUpdate.ParsePublicAsset(otherRow + assetRow, tag);
+        Assert(publicRelease.Version == version && publicRelease.DownloadUri == release.DownloadUri,
+            "The fallback did not find the expected installer in the public release page.");
+        foreach (string invalid in new[] { otherRow, assetRow + assetRow, otherRow + assetRow.Replace(digest, "sha256:broken") })
+        {
+            bool rejected = false;
+            try { ReleaseUpdate.ParsePublicAsset(invalid, tag); }
+            catch (ProxyFailure) { rejected = true; }
+            Assert(rejected, "Invalid installer metadata from the public release page was accepted.");
+        }
         release.Verify(binary);
+        publicRelease.Verify(binary);
         string candidate = Path.GetTempFileName();
         try
         {
             byte[] modified = File.ReadAllBytes(binary);
             modified[modified.Length - 1] ^= 1;
             File.WriteAllBytes(candidate, modified);
-            bool rejected = false;
-            try { release.Verify(candidate); }
-            catch (ProxyFailure) { rejected = true; }
-            Assert(rejected, "An altered update installer was accepted.");
+            foreach (var source in new[] { release, publicRelease })
+            {
+                bool rejected = false;
+                try { source.Verify(candidate); }
+                catch (ProxyFailure) { rejected = true; }
+                Assert(rejected, "An altered update installer was accepted.");
+            }
         }
         finally { File.Delete(candidate); }
-        Console.WriteLine("PASS update version comparison, trusted release URLs and rejection of a tampered installer");
+        Console.WriteLine("PASS update version comparison, GitHub Releases fallback, trusted URLs and rejection of a tampered installer");
     }
 
     private static void CheckAmneziaImport()
@@ -233,6 +281,183 @@ internal static class NetworkChecks
             if (Directory.Exists(folder)) Directory.Delete(folder);
         }
         Console.WriteLine("PASS connection log, safe diagnostics, rotation and keeping the system session on outage");
+    }
+
+    private static string FixtureAwg()
+    {
+        string key = Convert.ToBase64String(Enumerable.Repeat((byte)7, 32).ToArray());
+        return "[Interface]\nPrivateKey = " + key + "\nAddress = 192.0.2.2/32\nHeaderProtectionKey = " + key +
+            "\nRekeyTimeout = 3-8\nRandomTrailers = true\n[Peer]\nPublicKey = " + key +
+            "\nEndpoint = 198.51.100.22:3443\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n";
+    }
+
+    private static string FixtureVless(string transport = "tcp")
+    {
+        string key = Convert.ToBase64String(Enumerable.Repeat((byte)7, 32).ToArray()).TrimEnd('=');
+        return "vless://13a59535-5e8f-4d61-b99b-d04dcb9ab014@198.51.100.22:3443?security=reality&type=" +
+            transport + "&sni=www.example.test&fp=chrome&pbk=" + key + "&sid=0123";
+    }
+
+    private static void CheckTransportProfiles()
+    {
+        string home = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "catalog-fixture-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new TransportProfileStore(home);
+            var catalog = store.Read();
+            Assert(catalog.Selected() == null, "An empty profile catalog selected a carrier.");
+            var germanAwg = catalog.Add("Германия", TransportProfile.Awg, FixtureAwg());
+            var germanVless = catalog.Add("германия", TransportProfile.Vless, FixtureVless());
+            var another = catalog.Add("Гренландия", TransportProfile.Awg, FixtureAwg());
+            string first = germanAwg.Id;
+            Assert(catalog.Add("Германия", TransportProfile.Awg, FixtureAwg()).Id == first &&
+                catalog.Profiles.Count == 3, "Replacing one profile changed another country or protocol.");
+            Assert(germanVless.Country == germanAwg.Country && !germanVless.GetConnection().UsesUdp &&
+                another.GetConnection().UsesUdp, "Catalog did not retain UDP/TCP carrier selection.");
+            Assert(EmbeddedAmnezia.ParseVless(FixtureVless("xhttp") + "&path=%2Ffixture&mode=packet-up").Outbound.ContainsKey("xhttp-opts"),
+                "VLESS XHTTP was not parsed.");
+            foreach (string invalid in new[] { "vpn://fixture", FixtureVless().Replace("security=reality", "security=none"),
+                FixtureVless() + "&pbk=conflicting", FixtureVless("ws") })
+            {
+                bool denied = false;
+                try { catalog.Add("Новый профиль", TransportProfile.Vless, invalid); }
+                catch (ProxyFailure) { denied = true; }
+                Assert(denied, "Accepted an unsupported or ambiguous profile.");
+            }
+            catalog.SelectedId = germanVless.Id;
+            store.Save(catalog);
+            var saved = store.Read();
+            Assert(saved.Selected().Id == germanVless.Id && saved.Profiles.Count == 3, "Selection or profiles were lost after save.");
+            Assert(!Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(home, "TransportProfiles.dpapi"))).Contains("vless://"),
+                "A plaintext profile was written to disk.");
+            Console.WriteLine("PASS DPAPI profile catalog, country/protocol selection, replacement and invalid profile rejection");
+        }
+        finally { if (Directory.Exists(home)) Directory.Delete(home, true); }
+    }
+
+    private static void CheckEmbeddedAmnezia(bool vless = false)
+    {
+        string input = FixtureAwg();
+        var profile = vless ? EmbeddedAmnezia.ParseVless(FixtureVless()) : EmbeddedAmnezia.Parse(input);
+        Assert(profile.UsesUdp != vless, "Wrong network protocol for the carrier filter.");
+        Assert(profile.Port == 3443 && profile.ResolvePeer().Equals(IPAddress.Parse("198.51.100.22")), "Wrong carrier endpoint.");
+        bool invalid = false;
+        try { EmbeddedAmnezia.Parse(input.Replace("HeaderProtectionKey", "UnknownKey")); }
+        catch (ProxyFailure) { invalid = true; }
+        Assert(invalid, "A profile without a header protection key was accepted.");
+        var routed = TunRoutes.SessionPrefixes(new[] { profile.ResolvePeer() }).ToArray();
+        Assert(!routed.Any(prefix => prefix.Contains(TunRoutes.Prefix.Parse("10.44.1.7/32")) ||
+            prefix.Contains(TunRoutes.Prefix.Parse("198.51.100.22/32"))), "Private RDP or the carrier entered the TUN routes.");
+
+        var upstream = new NetworkCredential("fixture-user", "fixture-password");
+        var local = new NetworkCredential("sg", Guid.NewGuid().ToString("N"));
+        int port = SystemTunnel.FreePort(0);
+        var serializer = new JavaScriptSerializer();
+        string config = profile.MakeConfig(profile.ResolvePeer(), null, port, local, upstream);
+        var proxy = serializer.Deserialize<Dictionary<string, object>>(config);
+        var entries = (System.Collections.IList)proxy["proxies"];
+        var socks = (Dictionary<string, object>)entries[1];
+        Assert((string)socks["dialer-proxy"] == "SG-Amnezia" && (string)socks["server"] == Credentials.Profile.Address,
+            "The local core is not routing IPRoyal over AmneziaWG.");
+        string bridge = SystemTunnel.Config(upstream, port, 0, null, new[] { "example.ru" }, "Ethernet", null, local);
+        Assert(bridge.Contains("sg-direct") && bridge.Contains("example.ru") && !bridge.Contains(upstream.Password),
+            "The TUN configuration lost its direct sites or repeated the upstream password.");
+        Console.WriteLine("PASS " + (vless ? "VLESS Reality" : "AmneziaWG") + " profile, IPRoyal chain, direct sites, RDP and carrier routes");
+
+        int control;
+        do { control = SystemTunnel.FreePort(0); } while (control == port);
+        string keyForControl = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+        string home = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "embedded-fixture-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(home);
+            string tunConfig = Path.Combine(home, "tun-fixture.json");
+            File.WriteAllText(tunConfig, SystemTunnel.Config(upstream, port, 0, "SG VPN TUN fixture",
+                new[] { "example.ru" }, "Ethernet", null, local), new UTF8Encoding(false));
+            var check = new ProcessStartInfo(SystemTunnel.EnginePath, "check -c \"" + tunConfig + "\"") {
+                UseShellExecute = false, CreateNoWindow = true
+            };
+            using (var validator = Process.Start(check))
+            {
+                try { Assert(validator.WaitForExit(9000) && validator.ExitCode == 0, "sing-box rejected the embedded carrier TUN configuration."); }
+                finally { if (!validator.HasExited) validator.Kill(); }
+            }
+            Console.WriteLine("PASS sing-box validated the built-in carrier TUN configuration");
+
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+            using (var job = new BrowserSession())
+            using (var process = EmbeddedAmnezia.StartBootstrap(job, control, keyForControl, home))
+            {
+                try
+                {
+                    WaitForLoopback(control, process, "control");
+                    bool denied = false;
+                    try { EmbeddedAmnezia.ApplyConfig(control, "wrong-control-key", config, timeout.Token); }
+                    catch (ProxyFailure error)
+                    {
+                        var network = error.InnerException as WebException;
+                        var response = network == null ? null : network.Response as HttpWebResponse;
+                        denied = response != null && response.StatusCode == HttpStatusCode.Unauthorized;
+                    }
+                    Assert(denied, "The loopback controller accepted unauthorized configuration.");
+                    EmbeddedAmnezia.ApplyConfig(control, keyForControl, config, timeout.Token);
+                    WaitForLoopback(port, process, "SOCKS");
+                    CheckLocalSocksLogin(port, new NetworkCredential(local.UserName, "wrong-password"), false);
+                    CheckLocalSocksLogin(port, local, true);
+                    Console.WriteLine("PASS Mihomo startup, protected config delivery and authenticated loopback SOCKS");
+                }
+                finally
+                {
+                    job.Dispose();
+                    Assert(process.WaitForExit(3000), "The carrier remained after stopping SG VPN.");
+                }
+            }
+            Console.WriteLine("PASS carrier released its local port");
+        }
+        finally { if (Directory.Exists(home)) Directory.Delete(home, true); }
+    }
+
+    private static void WaitForLoopback(int port, Process process, string endpoint)
+    {
+        var elapsed = Stopwatch.StartNew();
+        SocketError last = SocketError.Success;
+        while (elapsed.ElapsedMilliseconds < 10000 && !process.HasExited)
+        {
+            using (var client = new TcpClient())
+            {
+                try
+                {
+                    var pending = client.BeginConnect(IPAddress.Loopback, port, null, null);
+                    if (pending.AsyncWaitHandle.WaitOne(300))
+                    {
+                        client.EndConnect(pending);
+                        return;
+                    }
+                    last = SocketError.TimedOut;
+                }
+                catch (SocketException error) { last = error.SocketErrorCode; }
+            }
+            Thread.Sleep(75);
+        }
+        throw new IOException("The fixture did not open its " + endpoint + " port: " +
+            (process.HasExited ? "exit code " + process.ExitCode : last.ToString()) + ".");
+    }
+
+    private static void CheckLocalSocksLogin(int port, NetworkCredential login, bool accepted)
+    {
+        using (var client = new TcpClient())
+        {
+            client.Connect(IPAddress.Loopback, port);
+            client.ReceiveTimeout = client.SendTimeout = 3000;
+            var stream = client.GetStream();
+            stream.Write(new byte[] { 5, 2, 0, 2 }, 0, 4);
+            Assert(stream.ReadByte() == 5 && stream.ReadByte() == 2, "SOCKS accepted unauthenticated local access.");
+            byte[] user = Encoding.UTF8.GetBytes(login.UserName);
+            byte[] pass = Encoding.UTF8.GetBytes(login.Password);
+            byte[] packet = new byte[] { 1, (byte)user.Length }.Concat(user).Concat(new byte[] { (byte)pass.Length }).Concat(pass).ToArray();
+            stream.Write(packet, 0, packet.Length);
+            Assert(stream.ReadByte() == 1 && (stream.ReadByte() == 0) == accepted, "Unexpected local SOCKS authentication result.");
+        }
     }
 
     private static void CheckStartupChainDiagnostics()
@@ -864,7 +1089,14 @@ internal static class NetworkChecks
                 TextRenderer.MeasureText(import.Text, import.Font).Width + 16 <= import.Width, "The import button does not fit.");
             Assert(window.Text == "SG VPN" && window.AcceptButton != null, "Missing main form title or default action.");
             var mode = window.Controls.OfType<ComboBox>().Single(control => control.AccessibleName == "Режим подключения");
-            Assert(mode.SelectedItem as string == "Все приложения через Amnezia", "A normal launch did not select the Amnezia mode.");
+            Assert(mode.SelectedItem as string == "Все приложения · встроенный туннель", "A normal launch did not select the built-in mode.");
+            Assert(mode.Items.Contains("Все приложения · прокси AmneziaVPN"), "The legacy system mode was removed.");
+            Assert(window.Controls.OfType<Button>().Any(control => control.Text == "Импорт профиля"),
+                "The profile picker is missing.");
+            var selectors = window.Controls.OfType<Panel>().SelectMany(panel => panel.Controls.OfType<ComboBox>()).ToArray();
+            Assert(selectors.Any(control => control.AccessibleName == "Страна входного туннеля") &&
+                selectors.Any(control => control.AccessibleName == "Протокол входного туннеля"), "Carrier selectors are missing.");
+            using (var profile = new TransportProfileDialog("Германия")) CheckBounds(profile);
             var recovery = window.Controls.OfType<Panel>().SelectMany(panel => panel.Controls.OfType<Button>())
                 .Single(button => button.Text == "Снять блокировку");
             var sidebar = recovery.Parent;
@@ -878,7 +1110,7 @@ internal static class NetworkChecks
             }
             finally { window.Controls.Add(sidebar); }
             Assert(system.Controls.OfType<ComboBox>().Any(control =>
-                control.SelectedItem as string == "Все приложения через Amnezia"), "Elevated handoff did not select the system mode.");
+                control.SelectedItem as string == "Все приложения · встроенный туннель"), "Elevated handoff did not select the system mode.");
             Assert(credentials.Controls.OfType<TextBox>().Count() == 5 &&
                 credentials.Controls.OfType<TextBox>().Any(control => control.UseSystemPasswordChar), "Password field is not masked.");
         }
