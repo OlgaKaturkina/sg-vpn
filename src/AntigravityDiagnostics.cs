@@ -99,37 +99,56 @@ internal sealed class AntigravityCheckWindow : Form
         this.proxy = proxy;
         this.route = route;
         Text = "Диагностика Antigravity";
-        ClientSize = new Size(564, 313);
+        ClientSize = new Size(584, 368);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
         MinimizeBox = MaximizeBox = false;
+        DoubleBuffered = true;
         AutoScaleMode = AutoScaleMode.Dpi;
-        BackColor = SgColors.Paper;
+        BackColor = SgColors.Canvas;
         ForeColor = SgColors.Ink;
-        Font = new Font("Segoe UI", 10);
+        Font = SgFonts.Text(9.5f);
+        Win11Chrome.Apply(this);
 
-        SgWindow.Label(this, "DNS Windows и доступность Google", 22, 17, 520, 32).Font =
-            new Font("Segoe UI", 15, FontStyle.Bold);
-        SgWindow.Label(this, route, 24, 56, 516, 24).ForeColor = SgColors.Muted;
+        var heading = SgWindow.Label(this, "DNS Windows и доступность Google", 24, 18, 536, 28);
+        heading.Font = SgFonts.Display(14f);
+        heading.BackColor = SgColors.Canvas;
+        var subtitle = SgWindow.Label(this, route, 24, 50, 536, 22);
+        subtitle.ForeColor = SgColors.Muted;
+        subtitle.BackColor = SgColors.Canvas;
+
         results = new ListView
         {
             View = View.Details, FullRowSelect = true, MultiSelect = false, HeaderStyle = ColumnHeaderStyle.Nonclickable,
-            BackColor = SgColors.Paper, ForeColor = SgColors.Ink, AccessibleName = "Результаты диагностики Antigravity"
+            BorderStyle = BorderStyle.None, BackColor = SgColors.White, ForeColor = SgColors.Ink,
+            Font = SgFonts.Text(9.5f), AccessibleName = "Результаты диагностики Antigravity"
         };
-        results.Columns.Add("Домен", 250);
-        results.Columns.Add("DNS Windows", 116);
-        results.Columns.Add("HTTPS", 146);
-        SgWindow.Add(this, results, 24, 88, 516, 108);
-        status = SgWindow.Label(this, "", 24, 208, 516, 40);
+        results.Columns.Add("Домен", 254);
+        results.Columns.Add("DNS Windows", 126);
+        results.Columns.Add("HTTPS", 130);
+        SgWindow.Add(this, results, 34, 92, 516, 132);
+
+        status = SgWindow.Label(this, "", 24, 246, 536, 40);
         status.ForeColor = SgColors.Muted;
-        run = SgWindow.Button(this, "Проверить снова", null, 24, 257, 179, 38, false);
+        status.BackColor = SgColors.Canvas;
+
+        run = SgWindow.Button(this, "Проверить снова", "refresh", 24, 316, 186, 36, true);
+        run.BackdropColor = SgColors.FooterBar;
         run.Click += Run;
-        var close = SgWindow.Button(this, "Закрыть", null, 408, 257, 132, 38, false);
+        var close = SgWindow.Button(this, "Закрыть", null, 432, 316, 128, 36, false);
+        close.BackdropColor = SgColors.FooterBar;
         close.Click += delegate { Close(); };
         CancelButton = close;
         Shown += Run;
         Disposed += delegate { if (pending != null) pending.Cancel(); };
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        SgPaint.DrawCard(e.Graphics, new Rectangle(24, 82, 536, 152), 8);
+        SgPaint.DrawFooterBar(e.Graphics, ClientRectangle, 68);
     }
 
     private async void Run(object sender, EventArgs args)
@@ -141,7 +160,13 @@ internal sealed class AntigravityCheckWindow : Form
         status.Text = "Проверяем DNS и HTTPS…";
         results.Items.Clear();
         foreach (string host in AntigravityDiagnostics.Hosts)
-            results.Items.Add(new ListViewItem(new[] { host, "Проверяем…", "Проверяем…" }));
+        {
+            var item = new ListViewItem(new[] { host, "Проверяем…", "Проверяем…" });
+            item.UseItemStyleForSubItems = false;
+            item.SubItems[1].ForeColor = SgColors.Muted;
+            item.SubItems[2].ForeColor = SgColors.Muted;
+            results.Items.Add(item);
+        }
         var log = new ConnectionLog("Диагностика Antigravity");
         log.Step(route);
         try
@@ -152,8 +177,11 @@ internal sealed class AntigravityCheckWindow : Form
             for (int i = 0; i < checkedHosts.Length; i++)
             {
                 var result = checkedHosts[i];
-                results.Items[i].SubItems[1].Text = result.Dns;
-                results.Items[i].SubItems[2].Text = result.Https;
+                var item = results.Items[i];
+                item.SubItems[1].Text = result.Dns;
+                item.SubItems[1].ForeColor = result.Dns == "Адрес получен" ? SgColors.SuccessInk : SgColors.ErrorInk;
+                item.SubItems[2].Text = result.Https;
+                item.SubItems[2].ForeColor = result.Https.StartsWith("HTTP ", StringComparison.Ordinal) ? SgColors.SuccessInk : SgColors.ErrorInk;
                 log.Record(result.Host + " · DNS " + result.Dns + " · HTTPS " + result.Https);
             }
             status.Text = "Код HTTP означает, что получен ответ. Вход и ответы модели проверяются в Antigravity.";

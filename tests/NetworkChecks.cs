@@ -124,7 +124,9 @@ internal static class NetworkChecks
                     size = new FileInfo(binary).Length, digest }
             }
         });
-        var older = new Version(version.Major, version.Minor, version.Build - 1, 0);
+        var older = version.Build > 0 ? new Version(version.Major, version.Minor, version.Build - 1, 0) :
+            version.Minor > 0 ? new Version(version.Major, version.Minor - 1, 0, 0) :
+            new Version(version.Major - 1, 0, 0, 0);
         var release = ReleaseUpdate.Parse(json, older);
         Assert(release != null && release.Version == version && release.DownloadUri.AbsoluteUri == url, "Update discovery failed.");
         Assert(ReleaseUpdate.Parse(json, version) == null &&
@@ -186,6 +188,19 @@ internal static class NetworkChecks
             }
         }
         finally { File.Delete(candidate); }
+        string staleRoot = Path.Combine(Path.GetTempPath(), "SGVpnUpdates-" + Guid.NewGuid().ToString("N"));
+        string staleSubdir = Path.Combine(staleRoot, Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staleSubdir);
+        File.WriteAllText(Path.Combine(staleSubdir, ReleaseUpdate.AssetName), "stale");
+        try
+        {
+            ReleaseUpdate.CleanupOldDownloads(staleRoot);
+            Assert(Directory.GetDirectories(staleRoot).Length == 0, "Old update folders were not cleaned up.");
+        }
+        finally
+        {
+            if (Directory.Exists(staleRoot)) Directory.Delete(staleRoot, true);
+        }
         Console.WriteLine("PASS update version comparison, GitHub Releases fallback, trusted URLs and rejection of a tampered installer");
     }
 

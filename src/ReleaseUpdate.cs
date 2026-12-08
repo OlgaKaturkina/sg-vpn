@@ -22,6 +22,8 @@ internal sealed class ReleaseUpdate
     private const string PageAccept = "text/html";
     private const int MaxMetadata = 256 * 1024;
     private const int MaxInstaller = 128 * 1024 * 1024;
+    internal static readonly string UpdatesDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SG VPN Public", "Updates");
     internal static readonly Version InstalledVersion = Version.Parse(((AssemblyFileVersionAttribute)
         Attribute.GetCustomAttribute(typeof(ReleaseUpdate).Assembly, typeof(AssemblyFileVersionAttribute))).Version);
 
@@ -156,10 +158,26 @@ internal sealed class ReleaseUpdate
         return new Version(offered.Major, offered.Minor, offered.Build, 0);
     }
 
+    internal static void CleanupOldDownloads(string directory = null)
+    {
+        string root = directory ?? UpdatesDirectory;
+        if (!Directory.Exists(root)) return;
+        try
+        {
+            foreach (string folder in Directory.GetDirectories(root))
+            {
+                try { Directory.Delete(folder, true); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
     internal async Task<string> Download(string proxy, CancellationToken token)
     {
-        string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "SG VPN Public", "Updates", Guid.NewGuid().ToString("N"));
+        string folder = Path.Combine(UpdatesDirectory, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         string file = Path.Combine(folder, AssetName);
         try

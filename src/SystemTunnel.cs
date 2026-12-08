@@ -655,10 +655,16 @@ internal sealed class SystemTunnel : IDisposable
 
     internal static int FreePort(int preferred = 18792)
     {
-        var socket = new TcpListener(IPAddress.Loopback, preferred);
-        try { socket.Start(); return ((IPEndPoint)socket.LocalEndpoint).Port; }
-        catch (SocketException) { socket = new TcpListener(IPAddress.Loopback, 0); socket.Start(); return ((IPEndPoint)socket.LocalEndpoint).Port; }
-        finally { socket.Stop(); }
+        if (preferred != 0)
+        {
+            var preferredSocket = new TcpListener(IPAddress.Loopback, preferred);
+            try { preferredSocket.Start(); return ((IPEndPoint)preferredSocket.LocalEndpoint).Port; }
+            catch (SocketException) { }
+            finally { preferredSocket.Stop(); }
+        }
+        var fallbackSocket = new TcpListener(IPAddress.Loopback, 0);
+        try { fallbackSocket.Start(); return ((IPEndPoint)fallbackSocket.LocalEndpoint).Port; }
+        finally { fallbackSocket.Stop(); }
     }
 
     private static byte[] Read(Stream stream, int length)

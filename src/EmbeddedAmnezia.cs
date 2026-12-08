@@ -316,18 +316,29 @@ internal sealed class EmbeddedAmnezia
 
     internal static Process Launch(BrowserSession job, int socksPort, string config, CancellationToken token)
     {
-        int apiPort;
-        do { apiPort = SystemTunnel.FreePort(0); } while (apiPort == socksPort);
         string key = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
-        var process = StartBootstrap(job, apiPort, key, Path.Combine(ProfileDirectory, "AmneziaWG"));
-        try
+        string home = Path.Combine(ProfileDirectory, "AmneziaWG");
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            WaitForPort(process, apiPort, token);
-            ApplyConfig(apiPort, key, config, token);
-            WaitForPort(process, socksPort, token);
-            return process;
+            int apiPort;
+            do { apiPort = SystemTunnel.FreePort(0); } while (apiPort == socksPort);
+            var process = StartBootstrap(job, apiPort, key, home);
+            try
+            {
+                WaitForPort(process, apiPort, token);
+                ApplyConfig(apiPort, key, config, token);
+                WaitForPort(process, socksPort, token);
+                return process;
+            }
+            catch (ProxyFailure)
+            {
+                bool exited = process.HasExited;
+                process.Dispose();
+                if (!exited || token.IsCancellationRequested || attempt == 2) throw;
+            }
+            catch { process.Dispose(); throw; }
         }
-        catch { process.Dispose(); throw; }
+        throw new ProxyFailure("Встроенное ядро AmneziaWG не открыло локальный порт.");
     }
 
     internal static Process StartBootstrap(BrowserSession job, int apiPort, string key, string home)

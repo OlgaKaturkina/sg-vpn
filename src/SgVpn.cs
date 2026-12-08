@@ -18,21 +18,31 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.2.17.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
 
 internal sealed class SgWindow : Form
 {
+    private enum StatusTone
+    {
+        Idle,
+        Connecting,
+        Connected,
+        Outage,
+        Error
+    }
+
     private static readonly Color Accent = SgColors.Red;
-    private static readonly Color Paper = SgColors.Paper;
+    private static readonly Color Paper = SgColors.Canvas;
     private static readonly Color Ink = SgColors.Ink;
     private static readonly Color Muted = SgColors.Muted;
+    private readonly DoubleBufferedPanel sidebar;
     private readonly Label state, detail, exit, endpoint, notice;
     private readonly SoftButton toggle, releaseLock, openBrowser, check, editCredentials, importTransport;
     private readonly SoftButton closeApp;
     private readonly SoftButton checkAntigravity, updateButton;
-    private readonly ComboBox browserChoice, mode;
-    private readonly ComboBox countryChoice, protocolChoice;
-    private readonly Panel browserPanel, transportPanel;
+    private readonly FluentComboBox browserChoice, mode;
+    private readonly FluentComboBox countryChoice, protocolChoice;
+    private readonly DoubleBufferedPanel browserPanel, transportPanel;
     private readonly Label transportHint;
     private readonly TransportProfileStore profileStore = new TransportProfileStore();
     private TransportCatalog catalog;
@@ -52,8 +62,10 @@ internal sealed class SgWindow : Form
     internal ReleaseUpdate UpdateToInstall { get; private set; }
     internal string UpdateInstaller { get; private set; }
     private CancellationTokenSource pending;
+    private CancellationTokenSource ipCheck;
     private ExitInfo verified;
     private ConnectionLog activeLog;
+    private StatusTone statusTone = StatusTone.Idle;
     private bool closing;
     private bool exitRequested;
     private bool stopping;
@@ -69,109 +81,145 @@ internal sealed class SgWindow : Form
     internal SgWindow(bool connectSystem = false, bool connectHttp = false, bool legacy = false)
     {
         Text = "SG VPN";
-        ClientSize = new Size(774, 610);
+        ClientSize = new Size(800, 654);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         StartPosition = FormStartPosition.CenterScreen;
         MaximizeBox = false;
+        DoubleBuffered = true;
         AutoScaleMode = AutoScaleMode.Dpi;
-        Font = new Font("Segoe UI", 10);
+        Font = SgFonts.Text(9.5f);
         ForeColor = Ink;
         BackColor = Paper;
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        Win11Chrome.Apply(this);
 
-        var sidebar = new Panel { BackColor = Accent, ForeColor = SgColors.White };
-        Add(this, sidebar, 0, 0, 264, 610);
-        var mark = new PictureBox { Image = Symbols.Brand(54), SizeMode = PictureBoxSizeMode.Zoom };
-        Add(sidebar, mark, 27, 29, 54, 54);
-        var title = Label(sidebar, "SG VPN", 24, 100, 216, 44);
-        title.Font = new Font("Segoe UI", 24, FontStyle.Bold);
-        var subtitle = Label(sidebar, "Сингапур · IPRoyal ISP", 27, 151, 211, 30);
-        subtitle.ForeColor = SgColors.OnRed;
-        Add(sidebar, new Label { BackColor = Color.FromArgb(229, 126, 143) }, 27, 194, 211, 1);
-        state = Label(sidebar, "", 27, 219, 211, 56);
-        state.Font = new Font("Segoe UI", 17, FontStyle.Bold);
-        detail = Label(sidebar, "", 27, 277, 211, 100);
-        detail.ForeColor = subtitle.ForeColor;
-        toggle = Button(sidebar, "Подключить", "power", 27, 402, 211, 52, true);
+        sidebar = new DoubleBufferedPanel { BackColor = Paper, ForeColor = Ink };
+        sidebar.Paint += PaintSidebar;
+        Add(this, sidebar, 0, 0, 276, 654);
+
+        var mark = new PictureBox { Image = Symbols.Brand(88), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Paper };
+        Add(sidebar, mark, 22, 20, 44, 44);
+        var title = Label(sidebar, "SG VPN", 76, 18, 180, 30);
+        title.Font = SgFonts.Display(16.5f);
+        title.BackColor = Paper;
+        var subtitle = Label(sidebar, "Сингапур · IPRoyal ISP", 76, 47, 180, 20);
+        subtitle.Font = SgFonts.Text(9f);
+        subtitle.ForeColor = Muted;
+        subtitle.BackColor = Paper;
+
+        state = Label(sidebar, "", 36, 146, 204, 34);
+        state.Font = SgFonts.Display(14f);
+        state.BackColor = SgColors.White;
+        state.ForeColor = Ink;
+        detail = Label(sidebar, "", 36, 184, 204, 182);
+        detail.Font = SgFonts.Text(9.5f);
+        detail.ForeColor = Muted;
+        detail.BackColor = SgColors.White;
+
+        toggle = Button(sidebar, "Подключить", "power", 36, 384, 204, 46, true);
+        toggle.BackdropColor = SgColors.White;
         toggle.Click += Toggle;
         AcceptButton = toggle;
-        releaseLock = Button(sidebar, "Снять блокировку", null, 27, 466, 211, 36, false);
-        releaseLock.BackColor = Accent;
-        releaseLock.ForeColor = SgColors.White;
-        releaseLock.FlatAppearance.BorderColor = SgColors.OnRed;
+
+        releaseLock = Button(sidebar, "Снять блокировку", "unlock", 20, 488, 236, 40, false);
         releaseLock.AccessibleDescription = "Останавливает системный режим SG VPN и снимает его Kill Switch.";
         releaseLock.Click += ReleaseNetworkLock;
-        closeApp = Button(sidebar, "Закрыть", null, 27, 510, 211, 30, false);
-        closeApp.BackColor = Accent;
-        closeApp.ForeColor = SgColors.White;
-        closeApp.FlatAppearance.BorderSize = 0;
-        closeApp.AccessibleDescription = "Отключает SG VPN, снимает его Kill Switch и завершает приложение.";
-        closeApp.Click += delegate { ExitApplication(); };
-        updateButton = Button(sidebar, "Проверить обновления", null, 27, 553, 211, 40, false);
-        updateButton.BackColor = Accent;
-        updateButton.ForeColor = SgColors.White;
-        updateButton.FlatAppearance.BorderColor = SgColors.OnRed;
+
+        updateButton = Button(sidebar, "Проверить обновления", "update", 20, 538, 236, 40, false);
         updateButton.Click += async delegate
         {
             if (availableUpdate == null) await CheckForUpdate(true);
             else await InstallUpdate();
         };
 
-        var heading = Label(this, "Подключение", 293, 27, 222, 43);
-        heading.Font = new Font("Segoe UI", 22, FontStyle.Bold);
-        var sites = Button(this, "Исключения для сайтов", null, 525, 31, 217, 36, false);
+        closeApp = Button(sidebar, "Закрыть", "close", 20, 588, 236, 38, false);
+        closeApp.Variant = ButtonVariant.Subtle;
+        closeApp.AccessibleDescription = "Отключает SG VPN, снимает его Kill Switch и завершает приложение.";
+        closeApp.Click += delegate { ExitApplication(); };
+
+        var heading = Label(this, "Подключение", 298, 20, 236, 38);
+        heading.Font = SgFonts.Display(18.5f);
+        heading.BackColor = Paper;
+        var sites = Button(this, "Исключения для сайтов", "sites", 548, 22, 228, 36, false);
         sites.Click += delegate { using (var dialog = new SiteExclusionsDialog()) dialog.ShowDialog(this); };
-        var modeLabel = Label(this, "Режим", 296, 92, 109, 30);
-        modeLabel.ForeColor = Muted;
-        mode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Режим подключения" };
+
+        var modeLabel = Label(this, "Режим", 314, 95, 84, 24);
+        modeLabel.Font = SgFonts.Semibold(10f);
+        modeLabel.ForeColor = Ink;
+        modeLabel.BackColor = SgColors.White;
+        mode = new FluentComboBox { AccessibleName = "Режим подключения", Font = SgFonts.Text(9.5f), BackdropColor = SgColors.White };
         mode.Items.AddRange(new object[] { "Браузер и HTTP-прокси", "Все приложения · встроенный туннель", "Все приложения · прокси AmneziaVPN" });
-        Add(this, mode, 410, 86, 332, 35);
-        upstream = Label(this, "", 296, 128, 444, 28);
+        Add(this, mode, 404, 90, 354, 32);
+        upstream = Label(this, "", 314, 145, 444, 22);
+        upstream.Font = SgFonts.Text(9f);
         upstream.ForeColor = Muted;
-        editCredentials = Button(this, "Учётные данные IPRoyal", "settings", 296, 157, 245, 42, false);
+        upstream.BackColor = SgColors.White;
+        editCredentials = Button(this, "Учётные данные IPRoyal", "key", 314, 174, 248, 40, false);
+        editCredentials.BackdropColor = SgColors.White;
         editCredentials.Click += delegate { EditCredentials(); };
-        importTransport = Button(this, "Импорт профиля", null, 553, 157, 189, 42, false);
+        importTransport = Button(this, "Импорт профиля", "import", 572, 174, 186, 40, false);
+        importTransport.BackdropColor = SgColors.White;
         importTransport.Click += delegate { ImportTransport(); };
 
-        Separator(218);
-        browserPanel = new Panel();
-        transportPanel = new Panel();
-        Add(this, browserPanel, 296, 234, 446, 112);
-        Add(this, transportPanel, 296, 234, 446, 112);
-        Label(browserPanel, "Браузер", 0, 2, 446, 30).Font = new Font("Segoe UI", 13, FontStyle.Bold);
-        Label(browserPanel, "Отдельный профиль доступен в режиме HTTP-прокси.", 0, 37, 446, 29).ForeColor = Muted;
-        browserChoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Браузер SG VPN" };
-        Add(browserPanel, browserChoice, 0, 78, 151, 29);
+        browserPanel = new DoubleBufferedPanel { BackColor = SgColors.White, ForeColor = Ink };
+        transportPanel = new DoubleBufferedPanel { BackColor = SgColors.White, ForeColor = Ink };
+        Add(this, browserPanel, 312, 254, 448, 120);
+        Add(this, transportPanel, 312, 254, 448, 120);
+
+        var browserTitle = Label(browserPanel, "Браузер", 2, 4, 444, 22);
+        browserTitle.Font = SgFonts.Semibold(10.5f);
+        browserTitle.BackColor = SgColors.White;
+        var browserHint = Label(browserPanel, "Отдельный профиль доступен в режиме HTTP-прокси.", 2, 28, 444, 22);
+        browserHint.Font = SgFonts.Text(9f);
+        browserHint.ForeColor = Muted;
+        browserHint.BackColor = SgColors.White;
+        browserChoice = new FluentComboBox { AccessibleName = "Браузер SG VPN", Font = SgFonts.Text(9.5f), BackdropColor = SgColors.White };
+        Add(browserPanel, browserChoice, 2, 60, 186, 34);
         if (BrowserSession.Find(true) != null) browserChoice.Items.Add("Microsoft Edge");
         if (BrowserSession.Find(false) != null) browserChoice.Items.Add("Google Chrome");
         if (browserChoice.Items.Count > 0) browserChoice.SelectedIndex = 0;
-        openBrowser = Button(browserPanel, "Открыть браузер", "network", 164, 70, 282, 42, false);
+        openBrowser = Button(browserPanel, "Открыть браузер", "browser", 198, 58, 248, 38, false);
+        openBrowser.BackdropColor = SgColors.White;
         openBrowser.Click += delegate { OpenBrowser(); };
         browserChoice.SelectedIndexChanged += delegate { RefreshControls(); };
 
-        Label(transportPanel, "Страна входа", 0, 3, 248, 27);
-        Label(transportPanel, "Протокол", 260, 3, 186, 27);
-        countryChoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Страна входного туннеля" };
-        protocolChoice = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "Протокол входного туннеля" };
-        Add(transportPanel, countryChoice, 0, 34, 248, 33);
-        Add(transportPanel, protocolChoice, 260, 34, 186, 33);
-        transportHint = Label(transportPanel, "", 0, 70, 446, 39);
+        var countryLabel = Label(transportPanel, "Страна входа", 2, 4, 246, 22);
+        countryLabel.Font = SgFonts.Semibold(9.5f);
+        countryLabel.BackColor = SgColors.White;
+        var protocolLabel = Label(transportPanel, "Протокол", 260, 4, 186, 22);
+        protocolLabel.Font = SgFonts.Semibold(9.5f);
+        protocolLabel.BackColor = SgColors.White;
+        countryChoice = new FluentComboBox { AccessibleName = "Страна входного туннеля", Font = SgFonts.Text(9.5f), BackdropColor = SgColors.White };
+        protocolChoice = new FluentComboBox { AccessibleName = "Протокол входного туннеля", Font = SgFonts.Text(9.5f), BackdropColor = SgColors.White };
+        Add(transportPanel, countryChoice, 2, 32, 246, 34);
+        Add(transportPanel, protocolChoice, 260, 32, 186, 34);
+        transportHint = Label(transportPanel, "", 2, 74, 444, 40);
+        transportHint.Font = SgFonts.Text(9f);
         transportHint.ForeColor = Muted;
+        transportHint.BackColor = SgColors.White;
         countryChoice.SelectedIndexChanged += delegate { if (!fillingProfiles) FillProtocols(null); };
         protocolChoice.SelectedIndexChanged += delegate { if (!fillingProfiles) UpdateTransportHint(); };
 
-        Separator(363);
-        Section("Внешний IP", 382);
-        exit = Label(this, "Появится после подключения", 296, 418, 251, 43);
-        exit.ForeColor = Muted;
-        check = Button(this, "Проверить IP", null, 557, 413, 185, 42, false);
+        Section("Внешний IP", 416);
+        check = Button(this, "Проверить IP", "refresh", 582, 410, 176, 36, false);
+        check.BackdropColor = SgColors.White;
         check.Click += CheckIp;
-        endpoint = Label(this, "", 296, 464, 446, 26);
+        exit = Label(this, "Появится после подключения", 314, 456, 444, 28);
+        exit.Font = SgFonts.Text(10f);
+        exit.ForeColor = Muted;
+        exit.BackColor = SgColors.White;
+        endpoint = Label(this, "", 314, 488, 444, 22);
+        endpoint.Font = SgFonts.Mono(8.5f);
         endpoint.ForeColor = Muted;
-        notice = Label(this, "", 296, 493, 446, 42);
+        endpoint.BackColor = SgColors.White;
+        notice = Label(this, "", 314, 514, 444, 46);
+        notice.Font = SgFonts.Text(9f);
         notice.ForeColor = Muted;
-        Separator(541);
-        checkAntigravity = Button(this, "Проверить DNS и Antigravity", "network", 296, 553, 446, 40, false);
+        notice.BackColor = SgColors.White;
+
+        checkAntigravity = Button(this, "Проверить DNS и Antigravity", "activity", 296, 586, 480, 46, false);
+        checkAntigravity.Variant = ButtonVariant.ActionRow;
+        checkAntigravity.ShowChevron = true;
         checkAntigravity.Click += ShowAntigravityDiagnostics;
 
         LoadTransportProfiles();
@@ -238,7 +286,7 @@ internal sealed class SgWindow : Form
             }
             await CheckForUpdate(false);
         };
-        var trayMenu = new ContextMenuStrip();
+        var trayMenu = new ContextMenuStrip { Renderer = new Win11MenuRenderer() };
         trayMenu.Items.Add("Открыть SG VPN", null, delegate { RestoreWindow(); });
         trayMenu.Items.Add("Закрыть", null, delegate { ExitApplication(); });
         trayIcon = new NotifyIcon { Icon = Icon, Text = "SG VPN", ContextMenuStrip = trayMenu };
@@ -279,6 +327,7 @@ internal sealed class SgWindow : Form
         updateOperation = operation;
         updateButton.Text = "Проверяем обновления…";
         RefreshControls();
+        if (!manual) ReleaseUpdate.CleanupOldDownloads();
         var log = new ConnectionLog("Обновление");
         try
         {
@@ -379,6 +428,73 @@ internal sealed class SgWindow : Form
             MessageBox.Show(this, message, "Обновление SG VPN", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var g = e.Graphics;
+        SgPaint.DrawCard(g, new Rectangle(296, 78, 480, 152), 8);
+        using (var rule = new Pen(SgColors.Rule, 1f))
+        {
+            g.DrawLine(rule, 314, 134, 758, 134);
+        }
+        SgPaint.DrawCard(g, new Rectangle(296, 244, 480, 140), 8);
+        SgPaint.DrawCard(g, new Rectangle(296, 398, 480, 174), 8);
+    }
+
+    private void PaintSidebar(object sender, PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        using (var rule = new Pen(SgColors.Rule, 1f))
+        {
+            g.DrawLine(rule, sidebar.Width - 1, 0, sidebar.Width - 1, sidebar.Height);
+            g.DrawLine(rule, 20, 472, 256, 472);
+        }
+
+        var heroCard = new Rectangle(20, 88, 236, 360);
+        SgPaint.DrawCard(g, heroCard, 8);
+        SgPaint.DrawSingaporeTopBar(g, heroCard, 8);
+
+        string pillText;
+        Color pillFill;
+        Color pillBorder;
+        Color pillInk;
+        switch (statusTone)
+        {
+            case StatusTone.Connected:
+                pillText = "Подключено · SG";
+                pillFill = SgColors.SuccessFill;
+                pillBorder = SgColors.SuccessBorder;
+                pillInk = SgColors.SuccessInk;
+                break;
+            case StatusTone.Connecting:
+                pillText = "Подключение…";
+                pillFill = SgColors.CautionFill;
+                pillBorder = SgColors.CautionBorder;
+                pillInk = SgColors.CautionInk;
+                break;
+            case StatusTone.Outage:
+                pillText = "Обрыв связи";
+                pillFill = SgColors.ErrorFill;
+                pillBorder = SgColors.ErrorBorder;
+                pillInk = SgColors.ErrorInk;
+                break;
+            case StatusTone.Error:
+                pillText = "Ошибка";
+                pillFill = SgColors.ErrorFill;
+                pillBorder = SgColors.ErrorBorder;
+                pillInk = SgColors.ErrorInk;
+                break;
+            default:
+                pillText = "Не подключено";
+                pillFill = SgColors.NeutralFill;
+                pillBorder = SgColors.NeutralBorder;
+                pillInk = SgColors.NeutralInk;
+                break;
+        }
+        var pillFont = SgFonts.Semibold(8.5f);
+        SgPaint.DrawStatusPill(g, new Rectangle(36, 108, 204, 28), pillText, pillFill, pillBorder, pillInk, pillFont);
+    }
+
     private void HandleFormClosing(object sender, FormClosingEventArgs args)
     {
         if (args.CloseReason == CloseReason.UserClosing)
@@ -394,7 +510,7 @@ internal sealed class SgWindow : Form
             {
                 args.Cancel = true;
                 Disconnect();
-                SetStatus("Закрытие…", "Останавливаем подключение SG VPN.");
+                SetStatus("Закрытие…", "Останавливаем подключение SG VPN.", StatusTone.Connecting);
                 return;
             }
         }
@@ -413,7 +529,7 @@ internal sealed class SgWindow : Form
         SetStatus("Отключено", EmbeddedMode
             ? (SelectedTransport() == null ? "Импортируйте профиль для первого подключения." : "Выберите страну и протокол, затем подключитесь.")
             : SystemMode ? "При подключении SG VPN запустит локальный прокси Amnezia Premium." :
-            "Подключите прокси для браузера и приложений с настройкой HTTP-прокси.");
+            "Подключите прокси для браузера и приложений с настройкой HTTP-прокси.", StatusTone.Idle);
         RefreshControls();
     }
 
@@ -432,24 +548,20 @@ internal sealed class SgWindow : Form
 
     private void Section(string text, int y)
     {
-        Label(this, text, 294, y, 448, 30).Font = new Font("Segoe UI", 13, FontStyle.Bold);
-    }
-
-    private void Separator(int y)
-    {
-        Add(this, new Label { BackColor = SgColors.Rule }, 296, y, 446, 1);
+        var label = Label(this, text, 314, y, 256, 24);
+        label.Font = SgFonts.Semibold(10.5f);
+        label.BackColor = SgColors.White;
     }
 
     internal static SoftButton Button(Control parent, string text, string symbol, int x, int y, int width, int height, bool primary)
     {
         var button = new SoftButton
         {
-            Text = text, FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false,
-            BackColor = primary ? SgColors.White : Paper, ForeColor = primary ? Accent : Ink
+            Text = text,
+            Variant = primary ? ButtonVariant.Accent : ButtonVariant.Standard,
+            SymbolKind = symbol,
+            Font = primary ? SgFonts.Semibold(9.5f) : SgFonts.Text(9.5f)
         };
-        button.FlatAppearance.BorderSize = primary ? 0 : 1;
-        button.FlatAppearance.BorderColor = SgColors.Border;
-        if (symbol != null) button.Image = Symbols.Draw(symbol, Accent, 20);
         Add(parent, button, x, y, width, height);
         return button;
     }
@@ -467,7 +579,7 @@ internal sealed class SgWindow : Form
             if (dialog.ShowDialog(this) != DialogResult.OK) return;
         }
         PresentMode();
-        SetStatus("Отключено", "Учётные данные сохранены. Можно подключиться.");
+        SetStatus("Отключено", "Учётные данные сохранены. Можно подключиться.", StatusTone.Idle);
     }
 
     private void LoadTransportProfiles()
@@ -533,7 +645,7 @@ internal sealed class SgWindow : Form
     private bool ImportTransport()
     {
         if (profileError != null) LoadTransportProfiles();
-        if (profileError != null) { SetStatus("Ошибка профилей", profileError); return false; }
+        if (profileError != null) { SetStatus("Ошибка профилей", profileError, StatusTone.Error); return false; }
         using (var dialog = new TransportProfileDialog(countryChoice.SelectedItem as string))
         {
             while (dialog.ShowDialog(this) == DialogResult.OK)
@@ -550,7 +662,7 @@ internal sealed class SgWindow : Form
                     profileStore.Save(newCatalog);
                     catalog = newCatalog;
                     FillTransportChoices(imported);
-                    SetStatus("Отключено", "Профиль сохранён. Можно подключиться.");
+                    SetStatus("Отключено", "Профиль сохранён. Можно подключиться.", StatusTone.Idle);
                     return true;
                 }
                 catch (ProxyFailure error) { MessageBox.Show(this, error.Message, "Импорт профиля", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
@@ -640,7 +752,7 @@ internal sealed class SgWindow : Form
         var operation = new CancellationTokenSource();
         pending = operation;
         SetStatus("Подключение…", embedded ? "Запускаем " + carrier.Protocol + " и проверяем соединение." :
-            useSystem ? "Запускаем локальный прокси AmneziaVPN." : "Проверяем доступ к IPRoyal и внешний IP.");
+            useSystem ? "Запускаем локальный прокси AmneziaVPN." : "Проверяем доступ к IPRoyal и внешний IP.", StatusTone.Connecting);
         RefreshControls();
         try
         {
@@ -702,11 +814,11 @@ internal sealed class SgWindow : Form
 
     private async void CheckIp(object sender, EventArgs args)
     {
-        if ((relay == null && tunnel == null) || pending != null || verified == null) return;
+        if ((relay == null && tunnel == null) || pending != null || ipCheck != null || verified == null) return;
         var operation = new CancellationTokenSource();
         var log = activeLog;
         if (log != null) log.Record("Запрошена проверка внешнего IP.");
-        pending = operation;
+        ipCheck = operation;
         RefreshControls();
         notice.Text = "Проверяем внешний IP…";
         try
@@ -732,7 +844,12 @@ internal sealed class SgWindow : Form
                 else { Disconnect(); ShowFailure(error.Message, log, error); }
             }
         }
-        finally { FinishOperation(operation); }
+        finally
+        {
+            if (ipCheck == operation) ipCheck = null;
+            operation.Dispose();
+            if (!closing) RefreshControls();
+        }
     }
 
     private async Task MonitorExit(SystemTunnel current)
@@ -740,7 +857,7 @@ internal sealed class SgWindow : Form
         try
         {
             var result = await SystemTunnel.CheckExit(null, CancellationToken.None, null, current.Embedded);
-            if (tunnel != current || pending != null) return;
+            if (tunnel != current || pending != null || ipCheck != null) return;
             SystemTunnel.ConfirmExit(result);
             exitFailures = 0;
             if (interrupted)
@@ -775,8 +892,9 @@ internal sealed class SgWindow : Form
         verified = result;
         interrupted = false;
         SetStatus("Подключено", tunnel != null ? "Системный трафик TCP и UDP идёт через Amnezia и IPRoyal." :
-            "Откройте браузер SG VPN. При отключении его окна закроются.");
+            "Откройте браузер SG VPN. При отключении его окна закроются.", StatusTone.Connected);
         exit.Text = result.Address + (result.Country == "SG" ? " · Сингапур" : result.Country == null ? "" : " · " + result.Country);
+        exit.Font = SgFonts.Semibold(11f);
         exit.ForeColor = Ink;
         endpoint.Text = tunnel != null ? (tunnel.Embedded ? "TUN SG VPN · " + SelectedTransport().Protocol :
             "TUN SG VPN · Amnezia 127.0.0.1:" + tunnel.AmneziaPort) :
@@ -790,8 +908,10 @@ internal sealed class SgWindow : Form
         if (interrupted) return;
         interrupted = true;
         if (activeLog != null) activeLog.Record("Обрыв связи. " + reason + " Kill Switch остаётся включён.");
-        SetStatus("Обрыв связи", reason);
+        SetStatus("Обрыв связи", reason, StatusTone.Outage);
         exit.Text = "Прямой интернет заблокирован";
+        exit.Font = SgFonts.Semibold(10.5f);
+        exit.ForeColor = SgColors.ErrorInk;
         notice.Text = "Kill Switch включён.";
         RefreshControls();
     }
@@ -846,6 +966,7 @@ internal sealed class SgWindow : Form
     private void Disconnect()
     {
         if (diagnostics != null) diagnostics.Close();
+        if (ipCheck != null) ipCheck.Cancel();
         if (pending != null)
         {
             stopping = true;
@@ -864,31 +985,43 @@ internal sealed class SgWindow : Form
         interrupted = false;
         if (closing) return;
         SetStatus("Отключено", SystemMode ? "Системный режим SG VPN остановлен." :
-            "Прокси остановлен. Обычные окна браузера используют настройки Windows.");
+            "Прокси остановлен. Обычные окна браузера используют настройки Windows.", StatusTone.Idle);
         exit.Text = "Появится после подключения";
+        exit.Font = SgFonts.Text(10f);
         exit.ForeColor = Muted;
         endpoint.Text = "";
         notice.Text = SystemMode ? "SG VPN запустит Amnezia при подключении." : "";
         RefreshControls();
     }
 
-    private void SetStatus(string title, string description) { state.Text = title; detail.Text = description; }
+    private void SetStatus(string title, string description) { SetStatus(title, description, statusTone); }
+
+    private void SetStatus(string title, string description, StatusTone tone)
+    {
+        statusTone = tone;
+        state.Text = title;
+        detail.Text = description;
+        if (sidebar != null) sidebar.Invalidate();
+    }
+
     private void ShowFailure(string message, ConnectionLog log, Exception error)
     {
         if (log != null) log.Fail(message, error);
-        SetStatus("Ошибка подключения", message);
+        SetStatus("Ошибка подключения", message, StatusTone.Error);
     }
 
     private void RefreshControls()
     {
         bool active = verified != null;
         bool busy = pending != null;
+        bool checkingIp = ipCheck != null;
         toggle.Text = stopping ? "Остановка…" : active ? "Отключить" : busy ? "Отменить" : "Подключить";
+        toggle.Variant = active || busy ? ButtonVariant.Standard : ButtonVariant.Accent;
         toggle.Enabled = !stopping;
         editCredentials.Enabled = !active && !busy && tunnel == null;
         importTransport.Visible = EmbeddedMode;
         importTransport.Enabled = !active && !busy && tunnel == null;
-        editCredentials.Width = EmbeddedMode ? 245 : 446;
+        editCredentials.Width = EmbeddedMode ? 248 : 444;
         browserPanel.Visible = !EmbeddedMode;
         transportPanel.Visible = EmbeddedMode;
         countryChoice.Enabled = !active && !busy && tunnel == null && countryChoice.Items.Count != 0;
@@ -900,7 +1033,7 @@ internal sealed class SgWindow : Form
         updateButton.Enabled = updateOperation == null && !busy && !exitRequested;
         openBrowser.Enabled = !SystemMode && active && !busy && browserChoice.Items.Count != 0;
         browserChoice.Enabled = !SystemMode && !busy && browserChoice.Items.Count != 0;
-        check.Enabled = active && !busy && (tunnel == null || tunnel.Running);
+        check.Enabled = active && !busy && !checkingIp && (tunnel == null || tunnel.Running);
         if (!SystemMode && browserChoice.Items.Count == 0 && !active)
             notice.Text = "Для отдельного профиля нужен Microsoft Edge или Google Chrome.";
     }
@@ -908,47 +1041,63 @@ internal sealed class SgWindow : Form
 
 internal sealed class SiteExclusionsDialog : Form
 {
+    private readonly TextBox editor;
+
     internal SiteExclusionsDialog(Func<string[]> readAmneziaSites = null)
     {
         Text = "Исключения для сайтов";
-        ClientSize = new Size(534, 399);
+        ClientSize = new Size(560, 436);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterParent;
         MaximizeBox = MinimizeBox = ShowInTaskbar = false;
-        Font = new Font("Segoe UI", 10);
-        BackColor = SgColors.Paper;
+        DoubleBuffered = true;
+        Font = SgFonts.Text(9.5f);
+        BackColor = SgColors.Canvas;
         ForeColor = SgColors.Ink;
+        Win11Chrome.Apply(this);
 
-        Add(new Label { Text = "Домены и IP-адреса, по одному на строку", AutoSize = false }, 24, 21, 486, 25);
-        Add(new Label { Text = "Сайты .ru уже идут напрямую.",
-            ForeColor = SgColors.Muted }, 24, 49, 486, 40);
-        var editor = new TextBox { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical,
-            AccessibleName = "Исключения для сайтов", MaxLength = SiteExclusions.MaxTextLength };
-        Add(editor, 24, 88, 486, 193);
+        var title = new Label { Text = "Домены и IP-адреса, по одному на строку", Font = SgFonts.Display(13f), BackColor = SgColors.Canvas };
+        Add(title, 24, 18, 512, 28);
+        Add(new Label { Text = "Сайты .ru уже идут напрямую.", ForeColor = SgColors.Muted, BackColor = SgColors.Canvas }, 24, 50, 512, 22);
+
+        editor = new TextBox
+        {
+            Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical,
+            BorderStyle = BorderStyle.None, BackColor = SgColors.White, ForeColor = SgColors.Ink,
+            Font = SgFonts.Mono(9.5f), AccessibleName = "Исключения для сайтов", MaxLength = SiteExclusions.MaxTextLength
+        };
+        editor.Enter += delegate { Invalidate(); };
+        editor.Leave += delegate { Invalidate(); };
+        Add(editor, 34, 94, 492, 192);
+
         Add(new Label { Text = "Порты 80 и 443. Изменения применятся при следующем подключении.",
-            ForeColor = SgColors.Muted }, 24, 292, 486, 25);
+            ForeColor = SgColors.Muted, BackColor = SgColors.Canvas }, 24, 302, 512, 22);
 
-        var error = new Label { ForeColor = SgColors.Red };
-        Add(error, 24, 320, 486, 32);
-        var import = new Button { Text = "Импорт из Amnezia",
-            AccessibleDescription = "Добавляет в редактор сайты и IP-адреса из списка прямого доступа Amnezia." };
-        Add(import, 24, 355, 191, 33);
-        var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel };
-        var save = new Button { Text = "Сохранить", BackColor = SgColors.Red, ForeColor = SgColors.White,
-            FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false };
-        save.FlatAppearance.BorderSize = 0;
-        Add(cancel, 245, 355, 114, 33);
-        Add(save, 371, 355, 139, 33);
+        var error = new Label { ForeColor = SgColors.ErrorInk, BackColor = SgColors.Canvas };
+        Add(error, 24, 328, 512, 30);
+
+        var import = new SoftButton
+        {
+            Text = "Импорт из Amnezia", Variant = ButtonVariant.Standard, SymbolKind = "import",
+            Font = SgFonts.Text(9.5f), BackdropColor = SgColors.FooterBar,
+            AccessibleDescription = "Добавляет в редактор сайты и IP-адреса из списка прямого доступа Amnezia."
+        };
+        Add(import, 24, 384, 214, 36);
+        var cancel = new SoftButton { Text = "Отмена", DialogResult = DialogResult.Cancel, Variant = ButtonVariant.Standard, Font = SgFonts.Text(9.5f), BackdropColor = SgColors.FooterBar };
+        var save = new SoftButton { Text = "Сохранить", Variant = ButtonVariant.Accent, Font = SgFonts.Semibold(9.5f), BackdropColor = SgColors.FooterBar };
+        Add(cancel, 294, 384, 110, 36);
+        Add(save, 414, 384, 122, 36);
         CancelButton = cancel;
         ActiveControl = editor;
+        Shown += delegate { editor.Select(0, 0); };
         try { editor.Text = SiteExclusions.ReadText(); }
         catch (IOException) { error.Text = "Не удалось открыть список исключений."; }
         catch (UnauthorizedAccessException) { error.Text = "Нет доступа к списку исключений."; }
         Func<string[]> readImport = readAmneziaSites ?? AmneziaSiteImport.Read;
         import.Click += delegate
         {
-            error.ForeColor = SgColors.Red;
+            error.ForeColor = SgColors.ErrorInk;
             try
             {
                 var imported = readImport();
@@ -962,7 +1111,7 @@ internal sealed class SiteExclusionsDialog : Form
                 var merged = SiteExclusions.Parse(String.Join(Environment.NewLine, current.Concat(imported)));
                 int added = merged.Length - current.Length;
                 editor.Lines = merged;
-                error.ForeColor = SgColors.Ink;
+                error.ForeColor = SgColors.SuccessInk;
                 error.Text = added == 0 ? "Все записи Amnezia уже в списке." :
                     "Добавлено записей: " + added + ". Нажмите «Сохранить».";
             }
@@ -976,7 +1125,7 @@ internal sealed class SiteExclusionsDialog : Form
         };
         save.Click += delegate
         {
-            error.ForeColor = SgColors.Red;
+            error.ForeColor = SgColors.ErrorInk;
             try
             {
                 SiteExclusions.Save(SiteExclusions.Parse(editor.Text));
@@ -986,6 +1135,13 @@ internal sealed class SiteExclusionsDialog : Form
             catch (IOException) { error.Text = "Windows не сохранила список исключений."; }
             catch (UnauthorizedAccessException) { error.Text = "Нет доступа для сохранения списка."; }
         };
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        SgPaint.DrawInputFrame(e.Graphics, new Rectangle(24, 84, 512, 212), editor.Focused, editor.Enabled);
+        SgPaint.DrawFooterBar(e.Graphics, ClientRectangle, 68);
     }
 
     private void Add(Control control, int x, int y, int width, int height)
@@ -1004,46 +1160,53 @@ internal sealed class CredentialDialog : Form
     internal CredentialDialog()
     {
         Text = "Учётные данные IPRoyal";
-        ClientSize = new Size(478, 382);
+        ClientSize = new Size(496, 444);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         AutoScaleMode = AutoScaleMode.Dpi;
         StartPosition = FormStartPosition.CenterParent;
         MaximizeBox = MinimizeBox = ShowInTaskbar = false;
-        Font = new Font("Segoe UI", 10);
-        BackColor = SgColors.Paper;
+        DoubleBuffered = true;
+        Font = SgFonts.Text(9.5f);
+        BackColor = SgColors.Canvas;
         ForeColor = SgColors.Ink;
-        var summary = new Label { Text = "Введите данные своего сингапурского прокси IPRoyal.\r\nОни сохранятся в хранилище Windows." };
-        Add(summary, 24, 20, 430, 54);
-        Add(new Label { Text = "IPv4-адрес" }, 24, 80, 102, 27);
-        address.AccessibleName = "IPv4-адрес прокси";
-        address.MaxLength = 15;
-        Add(address, 131, 77, 323, 28);
-        Add(new Label { Text = "Порт HTTP" }, 24, 120, 102, 27);
-        httpPort.AccessibleName = "Порт HTTP";
-        httpPort.MaxLength = 5;
-        Add(httpPort, 131, 117, 87, 28);
-        Add(new Label { Text = "Порт SOCKS5" }, 239, 120, 114, 27);
-        socksPort.AccessibleName = "Порт SOCKS5";
-        socksPort.MaxLength = 5;
-        Add(socksPort, 367, 117, 87, 28);
-        Add(new Label { Text = "&Логин" }, 24, 160, 102, 27);
-        login.AccessibleName = "Логин";
-        login.MaxLength = 256;
-        Add(login, 131, 157, 323, 28);
-        Add(new Label { Text = "&Пароль" }, 24, 200, 102, 27);
-        password.AccessibleName = "Пароль";
-        password.UseSystemPasswordChar = true;
-        password.MaxLength = 512;
-        Add(password, 131, 197, 323, 28);
-        Add(new Label { Text = "До IPRoyal пароль передаётся по HTTP.\r\nHTTPS-сайты открываются через шифрованный туннель." }, 24, 238, 430, 50);
-        error.ForeColor = SgColors.Red;
-        Add(error, 24, 292, 430, 39);
-        var cancel = new Button { Text = "Отмена", DialogResult = DialogResult.Cancel };
-        var save = new Button { Text = "Сохранить", BackColor = SgColors.Red, ForeColor = SgColors.White,
-            FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false };
-        save.FlatAppearance.BorderSize = 0;
-        Add(cancel, 194, 335, 112, 33);
-        Add(save, 316, 335, 138, 33);
+        Win11Chrome.Apply(this);
+
+        var title = new Label { Text = "Данные прокси IPRoyal", Font = SgFonts.Display(13f), BackColor = SgColors.Canvas };
+        Add(title, 24, 18, 448, 28);
+        var summary = new Label { Text = "Введите данные своего сингапурского прокси IPRoyal. Они сохранятся в хранилище Windows.",
+            ForeColor = SgColors.Muted, BackColor = SgColors.Canvas };
+        Add(summary, 24, 48, 448, 36);
+
+        Add(new Label { Text = "IPv4-адрес", Font = SgFonts.Semibold(9.5f), BackColor = SgColors.Canvas }, 24, 90, 200, 20);
+        SetupInput(address, "IPv4-адрес прокси", 15, false);
+        Add(address, 34, 119, 428, 20);
+
+        Add(new Label { Text = "Порт HTTP", Font = SgFonts.Semibold(9.5f), BackColor = SgColors.Canvas }, 24, 154, 200, 20);
+        SetupInput(httpPort, "Порт HTTP", 5, false);
+        Add(httpPort, 34, 183, 196, 20);
+
+        Add(new Label { Text = "Порт SOCKS5", Font = SgFonts.Semibold(9.5f), BackColor = SgColors.Canvas }, 256, 154, 200, 20);
+        SetupInput(socksPort, "Порт SOCKS5", 5, false);
+        Add(socksPort, 266, 183, 196, 20);
+
+        Add(new Label { Text = "&Логин", Font = SgFonts.Semibold(9.5f), BackColor = SgColors.Canvas }, 24, 218, 200, 20);
+        SetupInput(login, "Логин", 256, false);
+        Add(login, 34, 247, 196, 20);
+
+        Add(new Label { Text = "&Пароль", Font = SgFonts.Semibold(9.5f), BackColor = SgColors.Canvas }, 256, 218, 200, 20);
+        SetupInput(password, "Пароль", 512, true);
+        Add(password, 266, 247, 196, 20);
+
+        Add(new Label { Text = "До IPRoyal пароль передаётся по HTTP. HTTPS-сайты открываются через шифрованный туннель.",
+            ForeColor = SgColors.Muted, BackColor = SgColors.Canvas, Font = SgFonts.Text(8.5f) }, 24, 284, 448, 36);
+        error.ForeColor = SgColors.ErrorInk;
+        error.BackColor = SgColors.Canvas;
+        Add(error, 24, 322, 448, 46);
+
+        var cancel = new SoftButton { Text = "Отмена", DialogResult = DialogResult.Cancel, Variant = ButtonVariant.Standard, Font = SgFonts.Text(9.5f), BackdropColor = SgColors.FooterBar };
+        var save = new SoftButton { Text = "Сохранить", Variant = ButtonVariant.Accent, Font = SgFonts.Semibold(9.5f), BackdropColor = SgColors.FooterBar };
+        Add(cancel, 230, 394, 112, 36);
+        Add(save, 352, 394, 120, 36);
         CancelButton = cancel;
         AcceptButton = save;
         save.Click += delegate
@@ -1059,6 +1222,30 @@ internal sealed class CredentialDialog : Form
             catch (Win32Exception) { error.Text = "Windows не сохранила данные. Проверьте доступ к хранилищу."; }
         };
         FormClosed += delegate { password.Clear(); };
+    }
+
+    private void SetupInput(TextBox box, string accessibleName, int maxLength, bool masked)
+    {
+        box.AccessibleName = accessibleName;
+        box.MaxLength = maxLength;
+        box.UseSystemPasswordChar = masked;
+        box.BorderStyle = BorderStyle.None;
+        box.BackColor = SgColors.White;
+        box.ForeColor = SgColors.Ink;
+        box.Font = SgFonts.Text(10f);
+        box.Enter += delegate { Invalidate(); };
+        box.Leave += delegate { Invalidate(); };
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        SgPaint.DrawInputFrame(e.Graphics, new Rectangle(24, 112, 448, 34), address.Focused, address.Enabled);
+        SgPaint.DrawInputFrame(e.Graphics, new Rectangle(24, 176, 216, 34), httpPort.Focused, httpPort.Enabled);
+        SgPaint.DrawInputFrame(e.Graphics, new Rectangle(256, 176, 216, 34), socksPort.Focused, socksPort.Enabled);
+        SgPaint.DrawInputFrame(e.Graphics, new Rectangle(24, 240, 216, 34), login.Focused, login.Enabled);
+        SgPaint.DrawInputFrame(e.Graphics, new Rectangle(256, 240, 216, 34), password.Focused, password.Enabled);
+        SgPaint.DrawFooterBar(e.Graphics, ClientRectangle, 64);
     }
 
     internal void SetSavedProfile(string name, ProxyProfile profile)

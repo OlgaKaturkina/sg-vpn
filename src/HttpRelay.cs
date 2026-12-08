@@ -80,11 +80,16 @@ internal sealed class HttpRelay : IDisposable
                 if (disposed || clients.Count >= MaxConnections * 2) { client.Close(); continue; }
                 clients.Add(client);
             }
-            Serve(client);
+            StartServe(client);
         }
     }
 
-    private async void Serve(TcpClient client)
+    private void StartServe(TcpClient client)
+    {
+        Serve(client).ContinueWith(t => GC.KeepAlive(t.Exception), TaskContinuationOptions.OnlyOnFaulted);
+    }
+
+    private async Task Serve(TcpClient client)
     {
         TcpClient remote = null;
         NetworkStream localStream = null, upstreamStream = null;
@@ -175,7 +180,7 @@ internal sealed class HttpRelay : IDisposable
             remote.Close();
             await outgoing.ConfigureAwait(false);
         }
-        catch (Exception error) { if (!IsConnectionError(error)) throw; }
+        catch (Exception) { }
         finally
         {
             client.Close();
