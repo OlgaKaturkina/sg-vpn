@@ -18,7 +18,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.1.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -44,6 +44,10 @@ internal sealed class SgWindow : Form
     private readonly FluentComboBox countryChoice, protocolChoice;
     private readonly DoubleBufferedPanel browserPanel, transportPanel;
     private readonly Label transportHint;
+    private readonly CheckBox singaporeTimeZone;
+    private readonly SessionTimeZone sessionTimeZone = new SessionTimeZone();
+    private bool loadingTimeZone;
+    private bool timeZoneReady;
     private readonly TransportProfileStore profileStore = new TransportProfileStore();
     private TransportCatalog catalog;
     private string profileError;
@@ -81,7 +85,7 @@ internal sealed class SgWindow : Form
     internal SgWindow(bool connectSystem = false, bool connectHttp = false, bool legacy = false)
     {
         Text = "SG VPN";
-        ClientSize = new Size(800, 654);
+        ClientSize = new Size(800, 686);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         StartPosition = FormStartPosition.CenterScreen;
         MaximizeBox = false;
@@ -95,7 +99,7 @@ internal sealed class SgWindow : Form
 
         sidebar = new DoubleBufferedPanel { BackColor = Paper, ForeColor = Ink };
         sidebar.Paint += PaintSidebar;
-        Add(this, sidebar, 0, 0, 276, 654);
+        Add(this, sidebar, 0, 0, 276, 686);
 
         var mark = new PictureBox { Image = Symbols.Brand(88), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Paper };
         Add(sidebar, mark, 22, 20, 44, 44);
@@ -200,24 +204,33 @@ internal sealed class SgWindow : Form
         countryChoice.SelectedIndexChanged += delegate { if (!fillingProfiles) FillProtocols(null); };
         protocolChoice.SelectedIndexChanged += delegate { if (!fillingProfiles) UpdateTransportHint(); };
 
-        Section("Внешний IP", 416);
-        check = Button(this, "Проверить IP", "refresh", 582, 410, 176, 36, false);
+        singaporeTimeZone = new CheckBox
+        {
+            Text = "Часовой пояс Windows — Сингапур на время VPN",
+            Font = SgFonts.Text(9f), BackColor = Paper,
+            AccessibleDescription = "Меняет часовой пояс Windows и часы на панели задач. При отключении возвращает исходный пояс."
+        };
+        Add(this, singaporeTimeZone, 314, 392, 444, 24);
+        singaporeTimeZone.CheckedChanged += delegate { SaveTimeZonePreference(); };
+
+        Section("Внешний IP", 448);
+        check = Button(this, "Проверить IP", "refresh", 582, 442, 176, 36, false);
         check.BackdropColor = SgColors.White;
         check.Click += CheckIp;
-        exit = Label(this, "Появится после подключения", 314, 456, 444, 28);
+        exit = Label(this, "Появится после подключения", 314, 488, 444, 28);
         exit.Font = SgFonts.Text(10f);
         exit.ForeColor = Muted;
         exit.BackColor = SgColors.White;
-        endpoint = Label(this, "", 314, 488, 444, 22);
+        endpoint = Label(this, "", 314, 520, 444, 22);
         endpoint.Font = SgFonts.Mono(8.5f);
         endpoint.ForeColor = Muted;
         endpoint.BackColor = SgColors.White;
-        notice = Label(this, "", 314, 514, 444, 46);
+        notice = Label(this, "", 314, 546, 444, 46);
         notice.Font = SgFonts.Text(9f);
         notice.ForeColor = Muted;
         notice.BackColor = SgColors.White;
 
-        checkAntigravity = Button(this, "Проверить DNS и Antigravity", "activity", 296, 586, 480, 46, false);
+        checkAntigravity = Button(this, "Проверить DNS и Antigravity", "activity", 296, 618, 480, 46, false);
         checkAntigravity.Variant = ButtonVariant.ActionRow;
         checkAntigravity.ShowChevron = true;
         checkAntigravity.Click += ShowAntigravityDiagnostics;
@@ -273,6 +286,8 @@ internal sealed class SgWindow : Form
         {
             try
             {
+                LoadTimeZonePreference();
+                if (!ResolveTimeZoneRecovery()) return;
                 if (Credentials.Read() == null) EditCredentials();
                 PresentMode();
                 if ((connectHttp || (connectSystem && SystemTunnel.IsAdministrator())) && Credentials.Read() != null)
@@ -302,6 +317,71 @@ internal sealed class SgWindow : Form
             trayMenu.Dispose();
             monitor.Dispose();
         };
+    }
+
+    private static bool IsTimeZoneError(Exception error)
+    {
+        return error is IOException || error is UnauthorizedAccessException || error is Win32Exception ||
+            error is InvalidOperationException || error is System.Security.SecurityException;
+    }
+
+    private void LoadTimeZonePreference()
+    {
+        loadingTimeZone = true;
+        try
+        {
+            singaporeTimeZone.Checked = sessionTimeZone.Enabled;
+            timeZoneReady = true;
+        }
+        catch (Exception error)
+        {
+            if (!IsTimeZoneError(error)) throw;
+            timeZoneReady = false;
+            MessageBox.Show(this, "Не удалось прочитать настройку часового пояса. " + error.Message,
+                "Часовой пояс Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally { loadingTimeZone = false; }
+    }
+
+    private void SaveTimeZonePreference()
+    {
+        if (loadingTimeZone) return;
+        try
+        {
+            sessionTimeZone.Enabled = singaporeTimeZone.Checked;
+            timeZoneReady = true;
+        }
+        catch (Exception error)
+        {
+            if (!IsTimeZoneError(error)) throw;
+            MessageBox.Show(this, "Не удалось сохранить настройку часового пояса. " + error.Message,
+                "Часовой пояс Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            LoadTimeZonePreference();
+        }
+    }
+
+    private bool ResolveTimeZoneRecovery()
+    {
+        try
+        {
+            if (!sessionTimeZone.NeedsRecovery()) return true;
+            var answer = MessageBox.Show(this,
+                "После предыдущего сеанса SG VPN осталось сохранённое состояние часового пояса. " +
+                "Восстановить исходный пояс Windows?\n\n«Нет» — оставить текущий пояс. «Отмена» — решить позже.",
+                "Восстановление часового пояса", MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Question, MessageBoxDefaultButton.Button1);
+            if (answer == DialogResult.Cancel) return false;
+            if (answer == DialogResult.Yes) sessionTimeZone.Recover();
+            else sessionTimeZone.KeepCurrent();
+            return true;
+        }
+        catch (Exception error)
+        {
+            if (!IsTimeZoneError(error)) throw;
+            MessageBox.Show(this, "Не удалось обработать восстановление часового пояса. " + error.Message,
+                "Часовой пояс Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
     }
 
     private void RestoreWindow()
@@ -438,7 +518,7 @@ internal sealed class SgWindow : Form
             g.DrawLine(rule, 314, 134, 758, 134);
         }
         SgPaint.DrawCard(g, new Rectangle(296, 244, 480, 140), 8);
-        SgPaint.DrawCard(g, new Rectangle(296, 398, 480, 174), 8);
+        SgPaint.DrawCard(g, new Rectangle(296, 430, 480, 174), 8);
     }
 
     private void PaintSidebar(object sender, PaintEventArgs e)
@@ -686,6 +766,8 @@ internal sealed class SgWindow : Form
             Disconnect();
             return;
         }
+        if (!timeZoneReady) LoadTimeZonePreference();
+        if (!timeZoneReady || !ResolveTimeZoneRecovery()) return;
         if (diagnostics != null) diagnostics.Close();
         bool useSystem = SystemMode;
         bool embedded = EmbeddedMode;
@@ -778,6 +860,18 @@ internal sealed class SgWindow : Form
             operation.Token.ThrowIfCancellationRequested();
             ShowExit(result);
             activeLog = log;
+            if (singaporeTimeZone.Checked)
+            {
+                log.Step("Часовой пояс Windows");
+                try { sessionTimeZone.Begin(); }
+                catch (Exception error)
+                {
+                    if (!IsTimeZoneError(error)) throw;
+                    log.Fail("Не удалось установить часовой пояс Сингапура.", error);
+                    throw new ProxyFailure("Не удалось переключить часовой пояс Windows. Проверьте права и повторите подключение.");
+                }
+                log.Record("Установлен часовой пояс Сингапура. Часы Windows используют UTC+08:00.");
+            }
             exitFailures = 0;
             nextExitCheck = DateTime.UtcNow.AddSeconds(30);
             log.Step("Сеанс");
@@ -976,6 +1070,15 @@ internal sealed class SgWindow : Form
         bool system = tunnel != null;
         if (tunnel != null) { tunnel.Dispose(); tunnel = null; }
         if (relay != null) { relay.Dispose(); relay = null; }
+        try { sessionTimeZone.End(); }
+        catch (Exception error)
+        {
+            if (!IsTimeZoneError(error)) throw;
+            if (activeLog != null) activeLog.Fail("Не удалось восстановить часовой пояс Windows.", error);
+            MessageBox.Show(this, "Не удалось восстановить исходный часовой пояс Windows. " +
+                "SG VPN предложит восстановление при следующем запуске. " + error.Message,
+                "Часовой пояс Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
         if (activeLog != null)
         {
             activeLog.Record(system ? "Сеанс остановлен. Kill Switch SG VPN снят." : "Локальный HTTP-прокси остановлен.");
@@ -1015,6 +1118,7 @@ internal sealed class SgWindow : Form
         bool active = verified != null;
         bool busy = pending != null;
         bool checkingIp = ipCheck != null;
+        singaporeTimeZone.Enabled = !active && !busy && tunnel == null && !exitRequested;
         toggle.Text = stopping ? "Остановка…" : active ? "Отключить" : busy ? "Отменить" : "Подключить";
         toggle.Variant = active || busy ? ButtonVariant.Standard : ButtonVariant.Accent;
         toggle.Enabled = !stopping;

@@ -38,6 +38,7 @@ internal static class NetworkChecks
             }
             if (args.Length == 1 && args[0] == "--chain-diagnostics") { CheckStartupChainDiagnostics(); return 0; }
             if (args.Length == 1 && args[0] == "--update") { CheckReleaseUpdate(); return 0; }
+            if (args.Length == 1 && args[0] == "--session-time-zone") { CheckSessionTimeZone(); return 0; }
             if (args.Length == 2 && args[0] == "--check-current-update")
             {
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
@@ -83,6 +84,7 @@ internal static class NetworkChecks
                 return 0;
             }
             if (args.Length == 1 && args[0] == "--ui") { CheckUi(); CheckTrayLifecycle(); return 0; }
+            CheckSessionTimeZone();
             CheckAmneziaStartup();
             CheckConnectionLogAndOutage();
             CheckStartupChainDiagnostics();
@@ -103,6 +105,100 @@ internal static class NetworkChecks
             Console.Error.WriteLine(error.GetType().Name + ": " + error.Message);
             return 1;
         }
+    }
+
+    private static void CheckSessionTimeZone()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "sg-vpn-zone-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string zone = "Russian Standard Time";
+            bool fail = false;
+            Func<string> read = () => zone;
+            Action<string> write = value =>
+            {
+                if (fail) throw new IOException("Simulated failure");
+                zone = value;
+            };
+            var session = new SessionTimeZone(directory, read, write);
+            Assert(!session.Enabled, "Time zone switching must be disabled by default.");
+            session.Enabled = true;
+            Assert(new SessionTimeZone(directory, read, write).Enabled, "Setting was not persisted.");
+            session.Begin();
+            Assert(zone == "Singapore Standard Time", "Singapore zone was not applied.");
+            var oldSession = new SessionTimeZone(directory, read, write);
+            oldSession.End();
+            Assert(zone == "Singapore Standard Time", "An inactive session restored another session's zone.");
+            bool competitorRejected = false;
+            var competitor = new Thread(() =>
+            {
+                try { new SessionTimeZone(directory, read, write).Begin(); }
+                catch (IOException) { competitorRejected = true; }
+            });
+            competitor.Start();
+            competitor.Join();
+            Assert(competitorRejected && zone == "Singapore Standard Time", "Concurrent session was not rejected.");
+            session.End();
+            Assert(zone == "Russian Standard Time" && !session.NeedsRecovery(), "Original zone was not restored.");
+
+            Exception threadError = null;
+            var crashed = new Thread(() =>
+            {
+                try { new SessionTimeZone(directory, read, write).Begin(); }
+                catch (Exception error) { threadError = error; }
+            });
+            crashed.Start();
+            crashed.Join();
+            Assert(threadError == null, "The interrupted session did not start.");
+            var restarted = new SessionTimeZone(directory, read, write);
+            Assert(restarted.NeedsRecovery(), "Interrupted session was not detected.");
+            fail = true;
+            bool restoreFailed = false;
+            try { restarted.Recover(); }
+            catch (IOException) { restoreFailed = true; }
+            fail = false;
+            Assert(restoreFailed && restarted.NeedsRecovery(), "Failed restoration did not retain recovery state.");
+            restarted.Recover();
+            session.End();
+            Assert(zone == "Russian Standard Time" && !restarted.NeedsRecovery(), "Recovery failed.");
+
+            session.Begin();
+            zone = "Tokyo Standard Time";
+            session.End();
+            Assert(zone == "Tokyo Standard Time", "Manual time zone change was overwritten.");
+
+            zone = "Russian Standard Time";
+            crashed = new Thread(() =>
+            {
+                try { new SessionTimeZone(directory, read, write).Begin(); }
+                catch (Exception error) { threadError = error; }
+            });
+            crashed.Start();
+            crashed.Join();
+            Assert(threadError == null, "The second interrupted session did not start.");
+            restarted = new SessionTimeZone(directory, read, write);
+            restarted.KeepCurrent();
+            session.End();
+            Assert(zone == "Singapore Standard Time" && !restarted.NeedsRecovery(), "Keeping current zone failed.");
+
+            session.Begin();
+            session.End();
+            Assert(zone == "Singapore Standard Time" && !session.NeedsRecovery(), "An existing Singapore zone was changed.");
+
+            zone = "Russian Standard Time";
+            fail = true;
+            bool failed = false;
+            try { session.Begin(); }
+            catch (IOException) { failed = true; }
+            Assert(failed && zone == "Russian Standard Time", "A failed zone change was not reported.");
+            fail = false;
+            if (session.NeedsRecovery()) session.Recover();
+            session.Enabled = false;
+            Assert(!new SessionTimeZone(directory, read, write).Enabled, "Disabled setting was not persisted.");
+            Console.WriteLine("PASS session time zone switching and recovery");
+        }
+        finally { Directory.Delete(directory, true); }
     }
 
     private static void CheckReleaseUpdate()
