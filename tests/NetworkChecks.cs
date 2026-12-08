@@ -29,6 +29,8 @@ internal static class NetworkChecks
             if (args.Length == 1 && args[0] == "--system-profile") { CheckSystemProfile(); return 0; }
             if (args.Length == 1 && args[0] == "--embedded-amnezia") { CheckEmbeddedAmnezia(); return 0; }
             if (args.Length == 1 && args[0] == "--embedded-vless") { CheckEmbeddedAmnezia(true); return 0; }
+            if (args.Length == 1 && args[0] == "--ipv4-only") { CheckIpv4Only(); return 0; }
+            if (args.Length == 1 && args[0] == "--ipv6-routing") { CheckIpv6ExitConfiguration(); CheckIpv6ExitRouting(); return 0; }
             if (args.Length == 1 && args[0] == "--transport-profiles") { CheckTransportProfiles(); return 0; }
             if (args.Length == 2 && args[0] == "--validate-awg-config")
             {
@@ -84,6 +86,7 @@ internal static class NetworkChecks
                 return 0;
             }
             if (args.Length == 1 && args[0] == "--ui") { CheckUi(); CheckTrayLifecycle(); return 0; }
+            CheckIpv6ExitConfiguration();
             CheckSessionTimeZone();
             CheckAmneziaStartup();
             CheckConnectionLogAndOutage();
@@ -416,7 +419,7 @@ internal static class NetworkChecks
         {
             var store = new TransportProfileStore(home);
             var catalog = store.Read();
-            Assert(catalog.Selected() == null, "An empty profile catalog selected a carrier.");
+            Assert(catalog.Selected() == null && catalog.Ipv6ProfileId == null, "An empty profile catalog selected a carrier or IPv6 exit.");
             var germanAwg = catalog.Add("Германия", TransportProfile.Awg, FixtureAwg());
             var germanVless = catalog.Add("германия", TransportProfile.Vless, FixtureVless());
             var another = catalog.Add("Гренландия", TransportProfile.Awg, FixtureAwg());
@@ -436,14 +439,155 @@ internal static class NetworkChecks
                 Assert(denied, "Accepted an unsupported or ambiguous profile.");
             }
             catalog.SelectedId = germanVless.Id;
+            catalog.Ipv6ProfileId = another.Id;
             store.Save(catalog);
             var saved = store.Read();
-            Assert(saved.Selected().Id == germanVless.Id && saved.Profiles.Count == 3, "Selection or profiles were lost after save.");
+            Assert(saved.Selected().Id == germanVless.Id && saved.Profiles.Count == 3 && saved.Ipv6ProfileId == another.Id, "Selection or profiles were lost after save.");
             Assert(!Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(home, "TransportProfiles.dpapi"))).Contains("vless://"),
                 "A plaintext profile was written to disk.");
             Console.WriteLine("PASS DPAPI profile catalog, country/protocol selection, replacement and invalid profile rejection");
         }
         finally { if (Directory.Exists(home)) Directory.Delete(home, true); }
+    }
+
+    private static void CheckIpv6ExitConfiguration()
+    {
+        var profile = EmbeddedAmnezia.Parse(FixtureAwg());
+        var separate = EmbeddedAmnezia.ParseVless(FixtureVless().Replace("198.51.100.22", "198.51.100.23"));
+        var local = new NetworkCredential("fixture-local", "fixture-local-password");
+        var upstream = new NetworkCredential("fixture-provider", "fixture-provider-password");
+        var serializer = new JavaScriptSerializer();
+        string baseline = profile.MakeConfig(profile.ResolvePeer(), "Ethernet", 19001, local, upstream);
+        var original = serializer.Deserialize<Dictionary<string, object>>(baseline);
+        Assert(((System.Collections.IList)original["rules"]).Cast<string>().SequenceEqual(new[] { "MATCH,SG-IPRoyal" }),
+            "An unconfigured IPv6 exit changed the existing route.");
+        string configured = profile.MakeConfig(profile.ResolvePeer(), "Ethernet", 19001, local, upstream,
+            separate, separate.ResolvePeer());
+        var split = serializer.Deserialize<Dictionary<string, object>>(configured);
+        var proxies = (System.Collections.IList)split["proxies"];
+        var originalProxies = (System.Collections.IList)original["proxies"];
+        Assert(serializer.Serialize(proxies[0]) == serializer.Serialize(originalProxies[0]) &&
+            serializer.Serialize(proxies[1]) == serializer.Serialize(originalProxies[1]),
+            "Adding an IPv6 exit changed the IPRoyal IPv4 chain.");
+        Assert(((System.Collections.IList)split["rules"]).Cast<string>().SequenceEqual(new[] {
+            "IP-CIDR6,::/0,SG-IPv6,no-resolve", "MATCH,SG-IPRoyal" }),
+            "The IPv6 exit is missing or can be shadowed by the default IPRoyal route.");
+        var ipv6 = (Dictionary<string, object>)proxies[2];
+        Assert((string)ipv6["name"] == "SG-IPv6" && (string)ipv6["server"] == "198.51.100.23",
+            "The IPv6 exit did not use its selected endpoint.");
+        Assert((string)separate.Outbound["name"] == "SG-Amnezia",
+            "Generating the IPv6 exit mutated its reusable transport profile.");
+        var shared = serializer.Deserialize<Dictionary<string, object>>(profile.MakeConfig(profile.ResolvePeer(),
+            "Ethernet", 19001, local, upstream, profile, profile.ResolvePeer()));
+        Assert(((System.Collections.IList)shared["proxies"]).Count == 2 &&
+            ((System.Collections.IList)shared["rules"]).Cast<string>().SequenceEqual(new[] {
+                "IP-CIDR6,::/0,SG-Amnezia,no-resolve", "MATCH,SG-IPRoyal" }),
+            "Sharing the transport duplicated the peer or routed IPv6 back to IPRoyal.");
+        Console.WriteLine("PASS IPv6 exit selection preserves IPv4, prioritizes IPv6, shares peers and leaves profiles reusable");
+    }
+
+    private static void CheckIpv6ExitRouting()
+    {
+        var v4 = Listen();
+        var v6 = Listen();
+        var profile = EmbeddedAmnezia.Parse(FixtureAwg());
+        var separate = EmbeddedAmnezia.ParseVless(FixtureVless());
+        var local = new NetworkCredential("fixture-local", "fixture-password");
+        int port = SystemTunnel.FreePort(0);
+        int control;
+        do { control = SystemTunnel.FreePort(0); } while (control == port);
+        var serializer = new JavaScriptSerializer();
+        var config = serializer.Deserialize<Dictionary<string, object>>(profile.MakeConfig(profile.ResolvePeer(), null,
+            port, local, new NetworkCredential("fixture-provider", "fixture-password"), separate, separate.ResolvePeer()));
+        // Replace external transports with controlled local endpoints while preserving the generated route rules.
+        config["proxies"] = new object[] {
+            new { name = "SG-IPRoyal", type = "socks5", server = "127.0.0.1", port = Endpoint(v4).Port },
+            new { name = "SG-IPv6", type = "socks5", server = "127.0.0.1", port = Endpoint(v6).Port }
+        };
+        string home = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ipv6-fixture-" + Guid.NewGuid().ToString("N"));
+        string key = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var job = new BrowserSession())
+            using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
+            using (var process = EmbeddedAmnezia.StartBootstrap(job, control, key, home))
+            {
+                try
+                {
+                    WaitForLoopback(control, process, "IPv6 fixture control");
+                    EmbeddedAmnezia.ApplyConfig(control, key, serializer.Serialize(config), timeout.Token);
+                    WaitForLoopback(port, process, "IPv6 fixture SOCKS");
+                    CheckMockIpv6Route(v4, port, local, IPAddress.Parse("192.0.2.17"));
+                    CheckMockIpv6Route(v6, port, local, IPAddress.Parse("2001:db8::17"));
+                    Assert(!v4.Pending() && !v6.Pending(), "The core opened an unexpected outbound path.");
+                }
+                finally
+                {
+                    if (!process.HasExited) process.Kill();
+                    process.WaitForExit();
+                }
+            }
+            Console.WriteLine("PASS real Mihomo routes IPv4 and IPv6 to distinct loopback SOCKS exits");
+        }
+        finally
+        {
+            v4.Stop();
+            v6.Stop();
+            if (Directory.Exists(home)) Directory.Delete(home, true);
+        }
+    }
+
+    private static void CheckMockIpv6Route(TcpListener expected, int port, NetworkCredential local, IPAddress destination)
+    {
+        Task upstream = Task.Run(() =>
+        {
+            using (var client = Accept(expected))
+            {
+                var stream = client.GetStream();
+                Assert(stream.ReadByte() == 5, "The outbound did not use SOCKS5.");
+                int methods = stream.ReadByte();
+                ReadExact(stream, methods);
+                stream.Write(new byte[] { 5, 0 }, 0, 2);
+                string header = ReadExact(stream, 4);
+                int family = destination.AddressFamily == AddressFamily.InterNetworkV6 ? 4 : 1;
+                Assert(header[0] == 5 && header[1] == 1 && header[3] == family,
+                    "The outbound address family changed.");
+                string address = ReadExact(stream, destination.GetAddressBytes().Length);
+                Assert(address.Select(value => (byte)value).SequenceEqual(destination.GetAddressBytes()),
+                    "The outbound destination changed.");
+                ReadExact(stream, 2);
+                stream.Write(new byte[] { 5, 0, 0, 1, 127, 0, 0, 1, 0, 80 }, 0, 10);
+                Assert(ReadExact(stream, 4) == "ping", "The outbound payload was lost.");
+                Write(stream, "pong");
+            }
+        });
+        using (var client = Local(port))
+        {
+            var stream = client.GetStream();
+            stream.Write(new byte[] { 5, 1, 2 }, 0, 3);
+            Assert(ReadExact(stream, 2) == "\u0005\u0002", "The local SOCKS listener skipped authentication.");
+            byte[] user = Encoding.UTF8.GetBytes(local.UserName), password = Encoding.UTF8.GetBytes(local.Password);
+            var auth = new List<byte> { 1, (byte)user.Length };
+            auth.AddRange(user);
+            auth.Add((byte)password.Length);
+            auth.AddRange(password);
+            byte[] packet = auth.ToArray();
+            stream.Write(packet, 0, packet.Length);
+            Assert(ReadExact(stream, 2) == "\u0001\u0000", "Fixture authentication failed.");
+            var command = new List<byte> { 5, 1, 0,
+                (byte)(destination.AddressFamily == AddressFamily.InterNetworkV6 ? 4 : 1) };
+            command.AddRange(destination.GetAddressBytes());
+            command.AddRange(new byte[] { 0, 80 });
+            packet = command.ToArray();
+            stream.Write(packet, 0, packet.Length);
+            string reply = ReadExact(stream, 4);
+            Assert(reply[0] == 5 && reply[1] == 0, "The core rejected the fixture destination.");
+            int length = reply[3] == 1 ? 4 : reply[3] == 4 ? 16 : stream.ReadByte();
+            ReadExact(stream, length + 2);
+            Write(stream, "ping");
+            Assert(ReadExact(stream, 4) == "pong", "The response did not return through the selected exit.");
+        }
+        Assert(upstream.Wait(6000), "The selected mock SOCKS exit did not finish.");
     }
 
     private static void CheckEmbeddedAmnezia(bool vless = false)
@@ -786,20 +930,51 @@ internal static class NetworkChecks
         Console.WriteLine("PASS site ownership matching, direct HTTP and CONNECT, and upstream isolation");
     }
 
-    private static void CheckSystemSiteExclusions(BrowserSession job, NetworkCredential credential, CancellationToken token)
+    private static void CheckIpv4Only()
+    {
+        var credential = new NetworkCredential("fixture", "fixture");
+        var serializer = new JavaScriptSerializer();
+        string legacy = SystemTunnel.Config(credential, 10808, 0, null, new[] { "example.test" }, "Ethernet");
+        Assert(legacy == SystemTunnel.Config(credential, 10808, 0, null, new[] { "example.test" }, "Ethernet", null, null, false),
+            "The disabled IPv4-only option changed an existing caller's configuration.");
+        var config = serializer.Deserialize<Dictionary<string, object>>(SystemTunnel.Config(
+            credential, 10808, 0, null, new[] { "example.test" }, "Ethernet", null, null, true));
+        var route = (Dictionary<string, object>)config["route"];
+        var rules = ((System.Collections.IList)route["rules"]).Cast<Dictionary<string, object>>().ToArray();
+        var rejection = rules.Last();
+        Assert(Convert.ToInt32(rejection["ip_version"]) == 6 && (string)rejection["action"] == "reject" &&
+            (bool)rejection["no_drop"], "IPv4-only mode must promptly reject IPv6 after the existing direct and probe rules.");
+        Assert(rules.Take(rules.Length - 1).Any(rule => rule.ContainsKey("outbound") &&
+            (string)rule["outbound"] == "sg-direct"), "IPv4-only mode lost direct site exclusions.");
+        var dns = (Dictionary<string, object>)config["dns"];
+        var dnsRules = ((System.Collections.IList)dns["rules"]).Cast<Dictionary<string, object>>().ToArray();
+        int exclusion = Array.FindIndex(dnsRules, rule => rule.ContainsKey("server") && (string)rule["server"] == "sg-site-address");
+        int suppress = Array.FindIndex(dnsRules, rule => rule.ContainsKey("action") && (string)rule["action"] == "predefined" && !rule.ContainsKey("domain"));
+        Assert(exclusion >= 0 && suppress > exclusion, "IPv4-only DNS filtering shadows direct site exclusions.");
+        Assert(serializer.Serialize(config["outbounds"]) == serializer.Serialize(
+            serializer.Deserialize<Dictionary<string, object>>(legacy)["outbounds"]),
+            "IPv4-only mode changed the proxy or authentication chain.");
+        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(35)))
+        using (var job = new BrowserSession())
+            CheckSystemSiteExclusions(job, credential, timeout.Token, true);
+        Console.WriteLine("PASS IPv4-only DNS filtering, legacy compatibility, direct exclusions and final IPv6 rejection");
+    }
+
+    private static void CheckSystemSiteExclusions(BrowserSession job, NetworkCredential credential, CancellationToken token, bool ipv4Only = false)
     {
         int dnsPort;
         using (var reservation = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
             dnsPort = ((IPEndPoint)reservation.Client.LocalEndPoint).Port;
         int mixedPort = RandomPort();
         var website = Listen();
+        var proxyTrap = Listen();
         try
         {
             int sitePort = Endpoint(website).Port;
             string loopback = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback).Name;
             var serializer = new JavaScriptSerializer();
             var config = serializer.Deserialize<Dictionary<string, object>>(SystemTunnel.Config(
-                credential, 10808, 0, null, new[] { "example.test", "cloudflare.com", "127.0.0.1/32" }, loopback));
+                credential, 10808, 0, null, new[] { "example.test", "cloudflare.com", "127.0.0.1/32" }, loopback, null, null, ipv4Only));
             config["inbounds"] = new object[] {
                 new { type = "direct", tag = "sg-dns-fixture", listen = "127.0.0.1", listen_port = dnsPort,
                     network = "udp", override_address = TunRoutes.Gateway4, override_port = 53 },
@@ -813,7 +988,9 @@ internal static class NetworkChecks
                 { HttpRelay.CheckHost, "127.0.0.1" }
             } };
             var outbounds = (System.Collections.ArrayList)config["outbounds"];
-            outbounds[0] = new { type = "block", tag = "sg" };
+            outbounds[0] = ipv4Only
+                ? (object)new { type = "socks", tag = "sg", server = "127.0.0.1", server_port = Endpoint(proxyTrap).Port }
+                : new { type = "block", tag = "sg" };
             var route = (Dictionary<string, object>)config["route"];
             var rules = (System.Collections.ArrayList)route["rules"];
             ((Dictionary<string, object>)rules[0])["inbound"] = "sg-dns-fixture";
@@ -831,6 +1008,43 @@ internal static class NetworkChecks
                 Assert(DnsFixtureAddress(dnsPort, "other-example.test") == "127.0.0.1" &&
                     DnsFixtureAddress(dnsPort, "gitverse.ru.unrelated.test") == "127.0.0.1" &&
                     DnsFixtureAddress(dnsPort, HttpRelay.CheckHost) == "127.0.0.1", "An unrelated DNS answer or the IP checker was redirected.");
+                if (ipv4Only)
+                {
+                    foreach (int queryType in new[] { 28, 64, 65 })
+                    {
+                        byte[] answer = DnsFixtureAnswer(dnsPort, "other-example.test", queryType);
+                        Assert((answer[3] & 15) == 0 && answer[6] == 0 && answer[7] == 0,
+                            "IPv4-only DNS must return NOERROR without records for AAAA, SVCB and HTTPS.");
+                    }
+                    byte[] excludedV6 = DnsFixtureAnswer(dnsPort, "sub.example.test", 28);
+                    Assert((excludedV6[3] & 15) == 0 && excludedV6[7] == 1 &&
+                        new IPAddress(excludedV6.Skip(excludedV6.Length - 16).ToArray()).ToString().StartsWith("2001:2:5347:"),
+                        "IPv4-only mode suppressed an excluded site's synthetic IPv6 address.");
+                    foreach (int queryType in new[] { 64, 65 })
+                    {
+                        byte[] answer = DnsFixtureAnswer(dnsPort, "sub.example.test", queryType);
+                        // The hosts resolver has no HTTPS/SVCB fixture records and returns NXDOMAIN.
+                        Assert((answer[3] & 15) == 3, "Excluded HTTPS/SVCB queries did not reach the normal resolver.");
+                    }
+                }
+                if (ipv4Only)
+                {
+                    using (var client = Local(mixedPort))
+                    {
+                        var stream = client.GetStream();
+                        Write(stream, "CONNECT [2001:db8::17]:443 HTTP/1.1\r\nHost: [2001:db8::17]:443\r\n\r\n");
+                        // Mixed listeners may acknowledge CONNECT before dialing. EOF must arrive promptly.
+                        byte[] buffer = new byte[1024];
+                        try { while (stream.Read(buffer, 0, buffer.Length) > 0) { } }
+                        catch (IOException error)
+                        {
+                            var socketError = error.InnerException as SocketException;
+                            Assert(socketError != null && socketError.SocketErrorCode == SocketError.ConnectionReset,
+                                "Explicit IPv6 was left waiting instead of rejected.");
+                        }
+                    }
+                    Assert(!proxyTrap.Pending(), "Explicit IPv6 reached the IPRoyal outbound in IPv4-only mode.");
+                }
                 foreach (string address in new[] { synthetic, zoneAddress, "127.0.0.1" })
                 {
                     var echo = Task.Run(() => { using (var conn = Accept(website)) Write(conn.GetStream(), ReadExact(conn.GetStream(), 4)); });
@@ -844,6 +1058,7 @@ internal static class NetworkChecks
                     }
                     Assert(echo.Wait(5000), "The direct outbound did not reach the fixture website.");
                 }
+                Task blockedProxy = ipv4Only ? Task.Run(() => { using (var client = Accept(proxyTrap)) { } }) : null;
                 using (var client = Local(mixedPort))
                 {
                     var stream = client.GetStream();
@@ -857,14 +1072,22 @@ internal static class NetworkChecks
                         if (socket == null || socket.SocketErrorCode != SocketError.ConnectionReset) throw;
                     }
                 }
+                if (blockedProxy != null) Assert(blockedProxy.Wait(6000), "An IPv4 site did not retain its proxy route.");
                 Assert(!website.Pending(), "A second connection unexpectedly reached the direct website.");
             }
         }
-        finally { website.Stop(); }
+        finally { website.Stop(); proxyTrap.Stop(); }
         Console.WriteLine("PASS sing-box DNS isolation and direct routing for .ru and custom exclusions");
     }
 
     private static string DnsFixtureAddress(int port, string name)
+    {
+        byte[] answer = DnsFixtureAnswer(port, name, 1);
+        Assert(answer.Length >= 16 && answer[7] == 1, "The DNS fixture returned no address.");
+        return new IPAddress(answer.Skip(answer.Length - 4).ToArray()).ToString();
+    }
+
+    private static byte[] DnsFixtureAnswer(int port, string name, int queryType)
     {
         var packet = new List<byte> { 5, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 };
         foreach (string label in name.Split('.'))
@@ -872,7 +1095,7 @@ internal static class NetworkChecks
             packet.Add((byte)label.Length);
             packet.AddRange(Encoding.ASCII.GetBytes(label));
         }
-        packet.AddRange(new byte[] { 0, 0, 1, 0, 1 });
+        packet.AddRange(new byte[] { 0, (byte)(queryType >> 8), (byte)queryType, 0, 1 });
         using (var client = new UdpClient())
         {
             client.Client.ReceiveTimeout = 5000;
@@ -880,8 +1103,8 @@ internal static class NetworkChecks
             client.Send(packet.ToArray(), packet.Count);
             var sender = new IPEndPoint(IPAddress.Any, 0);
             byte[] answer = client.Receive(ref sender);
-            Assert(answer.Length >= 16 && answer[0] == 5 && answer[1] == 2 && answer[7] == 1, "The DNS fixture returned no address.");
-            return new IPAddress(answer.Skip(answer.Length - 4).ToArray()).ToString();
+            Assert(answer.Length >= 12 && answer[0] == 5 && answer[1] == 2, "The DNS fixture returned a malformed answer.");
+            return answer;
         }
     }
 
@@ -1163,9 +1386,11 @@ internal static class NetworkChecks
 
     private static void CheckUi()
     {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var modeField = typeof(SgWindow).GetField("mode", instance);
         using (var http = new SgWindow(connectHttp: true))
-            Assert(http.Controls.OfType<ComboBox>().Single(control => control.AccessibleName == "Режим подключения")
-                .SelectedIndex == 0, "The HTTP launch option did not select the HTTP-only mode.");
+            Assert(((ComboBox)modeField.GetValue(http)).SelectedIndex == 0,
+                "The HTTP launch option did not select the HTTP-only mode.");
         using (var diagnostics = new AntigravityCheckWindow(null, "HTTPS через системный режим SG VPN"))
         {
             CheckBounds(diagnostics);
@@ -1199,33 +1424,105 @@ internal static class NetworkChecks
                 !button.Bounds.IntersectsWith(import.Bounds)) &&
                 TextRenderer.MeasureText(import.Text, import.Font).Width + 16 <= import.Width, "The import button does not fit.");
             Assert(window.Text == "SG VPN" && window.AcceptButton != null, "Missing main form title or default action.");
-            var mode = window.Controls.OfType<ComboBox>().Single(control => control.AccessibleName == "Режим подключения");
+            var mode = (ComboBox)modeField.GetValue(window);
             Assert(mode.SelectedItem as string == "Все приложения · встроенный туннель", "A normal launch did not select the built-in mode.");
             Assert(mode.Items.Contains("Все приложения · прокси AmneziaVPN"), "The legacy system mode was removed.");
-            Assert(window.Controls.OfType<Button>().Any(control => control.Text == "Импорт профиля"),
-                "The profile picker is missing.");
-            var selectors = window.Controls.OfType<Panel>().SelectMany(panel => panel.Controls.OfType<ComboBox>()).ToArray();
-            Assert(selectors.Any(control => control.AccessibleName == "Страна входного туннеля") &&
-                selectors.Any(control => control.AccessibleName == "Протокол входного туннеля"), "Carrier selectors are missing.");
+            CheckConnectionSettings(window, mode);
             using (var profile = new TransportProfileDialog("Германия")) CheckBounds(profile);
             var recovery = window.Controls.OfType<Panel>().SelectMany(panel => panel.Controls.OfType<Button>())
                 .Single(button => button.Text == "Снять блокировку");
             var sidebar = recovery.Parent;
+            var version = sidebar.Controls.OfType<Label>()
+                .Single(label => label.Text == "Версия " + ReleaseUpdate.InstalledVersion.ToString(3));
+            Assert(TextRenderer.MeasureText(version.Text, version.Font).Width <= version.Width &&
+                sidebar.Controls.OfType<Label>().Where(label => label != version).All(label =>
+                    !label.Bounds.IntersectsWith(version.Bounds)), "The version label is clipped or overlaps another label.");
             // Check the button's visibility independently of the form being hidden in the test.
             window.Controls.Remove(sidebar);
             try
             {
                 Assert(recovery.Visible && recovery.Enabled, "Network recovery is unavailable in the idle Amnezia mode.");
+                Assert(version.Visible, "The version label is hidden at launch.");
                 mode.SelectedIndex = 0;
                 Assert(recovery.Visible && recovery.Enabled, "The HTTP mode hid or disabled network recovery.");
             }
             finally { window.Controls.Add(sidebar); }
-            Assert(system.Controls.OfType<ComboBox>().Any(control =>
-                control.SelectedItem as string == "Все приложения · встроенный туннель"), "Elevated handoff did not select the system mode.");
+            Assert(((ComboBox)modeField.GetValue(system)).SelectedItem as string == "Все приложения · встроенный туннель",
+                "Elevated handoff did not select the system mode.");
             Assert(credentials.Controls.OfType<TextBox>().Count() == 5 &&
                 credentials.Controls.OfType<TextBox>().Any(control => control.UseSystemPasswordChar), "Password field is not masked.");
         }
         Console.WriteLine("PASS WinForms controls, bounds and masked first-run password");
+    }
+
+    private static void CheckConnectionSettings(SgWindow window, ComboBox mode)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var windowType = typeof(SgWindow);
+        var settings = (ConnectionSettingsDialog)mode.Parent;
+        var open = window.Controls.OfType<SoftButton>().Single(button => button.Text == "Настройки");
+        var import = settings.Controls.OfType<SoftButton>().Single(button => button.Text == "Импорт профиля");
+        var credentials = settings.Controls.OfType<SoftButton>().Single(button => button.Text == "Учётные данные IPRoyal");
+        var timeZone = settings.Controls.OfType<CheckBox>().Single(checkBox => checkBox.Text.StartsWith("Часовой пояс Windows"));
+        var tunnelOptions = settings.Controls.OfType<Panel>().Single();
+        var selectors = tunnelOptions.Controls.OfType<ComboBox>().Select(control => control.AccessibleName).ToArray();
+        Assert(selectors.Contains("Страна входного туннеля") && selectors.Contains("Протокол входного туннеля") &&
+            selectors.Contains("Выход через VPN"), "The carrier and IPv6 selectors are missing from settings.");
+        Assert(!window.Controls.Contains(mode) && !window.Controls.Contains(import) && !window.Controls.Contains(timeZone),
+            "Connection options remained on the main form.");
+        foreach (var button in window.Controls.OfType<SoftButton>().Where(button => button.Top == open.Top))
+            Assert(TextRenderer.MeasureText(button.Text, button.Font).Width + 28 <= button.Width,
+                "A main toolbar button is clipped: " + button.Text);
+
+        int visits = 0;
+        Exception error = null;
+        using (var timer = new System.Windows.Forms.Timer { Interval = 50 })
+        {
+            timer.Tick += delegate
+            {
+                timer.Stop();
+                try
+                {
+                    Assert(settings.Visible && ReferenceEquals(windowType.GetProperty("SettingsOwner", instance)
+                        .GetValue(window, null), settings), "The settings button or dialog owner is wrong.");
+                    if (++visits == 1)
+                    {
+                        Assert(import.Visible && credentials.Enabled && timeZone.Enabled && tunnelOptions.Visible,
+                            "Built-in mode lost its settings.");
+                        CheckBounds(settings);
+                        int expandedHeight = settings.ClientSize.Height;
+                        mode.SelectedIndex = 0;
+                        Assert(!import.Visible && !tunnelOptions.Visible && settings.ClientSize.Height < expandedHeight &&
+                            settings.ClientRectangle.Contains(timeZone.Bounds), "Changing to HTTP did not update settings.");
+                    }
+                    else
+                    {
+                        Assert(mode.SelectedIndex == 0, "Reopening settings lost the current selection.");
+                        mode.SelectedIndex = 1;
+                        windowType.GetField("verified", instance).SetValue(window, new ExitInfo("198.51.100.9", "SG"));
+                        windowType.GetMethod("RefreshControls", instance).Invoke(window, null);
+                        Assert(!mode.Enabled && !credentials.Enabled && !import.Enabled && !timeZone.Enabled &&
+                            tunnelOptions.Controls.OfType<ComboBox>().All(control => !control.Enabled),
+                            "An active session allowed connection settings to change.");
+                        CheckBounds(settings);
+                    }
+                }
+                catch (Exception failure) { error = failure; }
+                finally { settings.Close(); }
+            };
+            var click = typeof(Control).GetMethod("OnClick", instance);
+            for (int visit = 0; visit < 2; visit++)
+            {
+                timer.Start();
+                click.Invoke(open, new object[] { EventArgs.Empty });
+                if (error != null) throw error;
+                Assert(!settings.Visible, "Closing settings did not return to the main form.");
+            }
+        }
+        windowType.GetField("verified", instance).SetValue(window, null);
+        windowType.GetMethod("RefreshControls", instance).Invoke(window, null);
+        Assert(visits == 2, "Settings could not be opened again.");
+        Console.WriteLine("PASS settings button, mode switching, reopening, child owner and session edit guards");
     }
 
     private static void CheckTrayLifecycle()

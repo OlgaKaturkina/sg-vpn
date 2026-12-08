@@ -738,6 +738,17 @@ internal static class Symbols
                     g.DrawEllipse(p, 13, 9.5f, 5, 5);
                     g.DrawEllipse(p, 6, 15.5f, 5, 5);
                     break;
+                case "gear":
+                    var teeth = new PointF[32];
+                    for (int i = 0; i < teeth.Length; i++)
+                    {
+                        double angle = i * Math.PI / 16;
+                        float radius = i % 4 == 1 || i % 4 == 2 ? 10f : 7.5f;
+                        teeth[i] = new PointF(12 + radius * (float)Math.Cos(angle), 12 + radius * (float)Math.Sin(angle));
+                    }
+                    g.DrawPolygon(p, teeth);
+                    g.DrawEllipse(p, 9, 9, 6, 6);
+                    break;
                 case "key":
                     g.DrawEllipse(p, 3, 8, 8, 8);
                     g.DrawLine(p, 11, 12, 21, 12);

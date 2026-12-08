@@ -19,11 +19,26 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
+internal sealed class TunnelEndpoint
+{
+    internal readonly IPAddress Address;
+    internal readonly int Port;
+    internal readonly bool UsesUdp;
+
+    internal TunnelEndpoint(IPAddress address, int port, bool usesUdp)
+    {
+        Address = address;
+        Port = port;
+        UsesUdp = usesUdp;
+    }
+}
+
 internal sealed class SystemTunnel : IDisposable
 {
     internal const string EngineHash = "8F30682EE198855440D2A7FE070D5D3653793B2D01BB8C85EEA88F93BBE7C8B9";
     internal static int SocksPort { get { return Credentials.Profile.SocksPort; } }
     internal const string CheckAddress = "1.1.1.1";
+    private const string Ipv6CheckHost = "[2606:4700:4700::1111]";
     private readonly TunRoutes routes = new TunRoutes();
     private readonly BrowserSession job = new BrowserSession();
     private Process engine;
@@ -31,6 +46,7 @@ internal sealed class SystemTunnel : IDisposable
     private TunSessionGuard guard;
     internal int AmneziaPort { get; private set; }
     internal bool Embedded { get; private set; }
+    internal bool HasIpv6Exit { get; private set; }
     internal bool Running { get { return engine != null && !engine.HasExited && (!Embedded || carrier != null && !carrier.HasExited); } }
     internal int? EngineExitCode { get { return engine != null && engine.HasExited ? (int?)engine.ExitCode : null; } }
     internal int? CarrierExitCode { get { return carrier != null && carrier.HasExited ? (int?)carrier.ExitCode : null; } }
@@ -59,8 +75,12 @@ internal sealed class SystemTunnel : IDisposable
     }
 
     internal static SystemTunnel Start(NetworkCredential credentials, CancellationToken token, string[] excludedSites, ConnectionLog log,
-        EmbeddedAmnezia profile = null)
+        EmbeddedAmnezia profile = null, EmbeddedAmnezia ipv6Profile = null)
     {
+        if (ipv6Profile != null && profile == null)
+            throw new ProxyFailure("Для отдельного выхода IPv6 выберите встроенный туннель.");
+        if (ipv6Profile != null && ipv6Profile.UsesUdp && !ipv6Profile.Outbound.ContainsKey("ipv6"))
+            throw new ProxyFailure("В выбранном профиле AmneziaWG для IPv6 должен быть адрес IPv6 от сервера.");
         log.Step("Права администратора и компонент SGVpnTun");
         if (!IsAdministrator()) throw new ProxyFailure("Для системного режима нужны права администратора Windows.");
         if (!VerifyEngine(EnginePath)) throw new ProxyFailure("Компонент SGVpnTun.exe отсутствует или не прошёл проверку.");
@@ -68,7 +88,7 @@ internal sealed class SystemTunnel : IDisposable
         TunSessionGuard.CheckLayout();
         log.Step("Проверка исходного маршрута Windows");
         EnsureNoCompetingDefault(profile == null);
-        var session = new SystemTunnel { Embedded = profile != null };
+        var session = new SystemTunnel { Embedded = profile != null, HasIpv6Exit = ipv6Profile != null };
         try
         {
             int service = 0;
@@ -89,18 +109,25 @@ internal sealed class SystemTunnel : IDisposable
                 throw new ProxyFailure("Windows не определила сетевой адаптер для исключений сайтов.");
 
             IPAddress peer = null;
+            TunnelEndpoint ipv6Exit = null;
             NetworkCredential carrierLogin = null;
             if (session.Embedded)
             {
                 log.Step(profile.UsesUdp ? "Запуск встроенного AmneziaWG" : "Запуск встроенного VLESS Reality");
-                peer = profile.ResolvePeer();
-                token.ThrowIfCancellationRequested();
-                var carrierNetwork = InternetInterface(peer.ToString());
-                if (carrierNetwork == null || carrierNetwork.Id != directNetwork.Id)
-                    throw new ProxyFailure("До входного сервера нужен прямой маршрут через основной сетевой адаптер.");
+                peer = ResolveCarrier(profile, directNetwork, token);
+                if (ipv6Profile != null && !ReferenceEquals(profile, ipv6Profile))
+                {
+                    var address = ResolveCarrier(ipv6Profile, directNetwork, token);
+                    if (profile.UsesUdp && ipv6Profile.UsesUdp && peer.Equals(address) && profile.Port == ipv6Profile.Port &&
+                        Equals(profile.Outbound["private-key"], ipv6Profile.Outbound["private-key"]))
+                        throw new ProxyFailure("Профили используют один ключ AmneziaWG на одном сервере. " +
+                            "Выберите один и тот же профиль для обоих маршрутов или используйте отдельный ключ для IPv6.");
+                    ipv6Exit = new TunnelEndpoint(address, ipv6Profile.Port, ipv6Profile.UsesUdp);
+                }
                 session.AmneziaPort = FreePort(0);
                 carrierLogin = new NetworkCredential("sg", Guid.NewGuid().ToString("N"));
-                string carrierConfig = profile.MakeConfig(peer, directNetwork.Name, session.AmneziaPort, carrierLogin, credentials);
+                string carrierConfig = profile.MakeConfig(peer, directNetwork.Name, session.AmneziaPort, carrierLogin,
+                    credentials, ipv6Profile, ipv6Exit == null ? null : ipv6Exit.Address);
                 session.carrier = EmbeddedAmnezia.Launch(session.job, session.AmneziaPort, carrierConfig, token);
             }
 
@@ -108,14 +135,14 @@ internal sealed class SystemTunnel : IDisposable
             string adapterName = "SG VPN TUN " + Guid.NewGuid().ToString("N").Substring(0, 8);
             session.engine = Launch(session.job, EnginePath, "run",
                 Config(credentials, session.AmneziaPort, mixedPort, adapterName, excludedSites,
-                    directNetwork.Name, SiteExclusions.CachePath, carrierLogin), token);
+                    directNetwork.Name, SiteExclusions.CachePath, carrierLogin, ipv4Only: !session.HasIpv6Exit), token);
             session.WaitFor(mixedPort, adapterName, token);
             log.Step("Проверка TCP и внешнего IP через Amnezia и IPRoyal");
             log.Record("Маршрут проверки: SGVpnTun 127.0.0.1:" + mixedPort + ", Amnezia 127.0.0.1:" +
                 session.AmneziaPort + ", IPRoyal SOCKS5 порт " + SocksPort + ".");
             try
             {
-                ConfirmExit(CheckExit("http://127.0.0.1:" + mixedPort, token, log, session.Embedded).GetAwaiter().GetResult(), log);
+                ConfirmExit(CheckExit("http://127.0.0.1:" + mixedPort, token, log).GetAwaiter().GetResult(), log);
             }
             catch (ProxyFailure error)
             {
@@ -141,13 +168,25 @@ internal sealed class SystemTunnel : IDisposable
             log.Step("Включение Kill Switch");
             session.guard = new TunSessionGuard(i4, i6, session.Embedded ? EmbeddedAmnezia.EnginePath : AmneziaServicePath,
                 EnginePath, session.AmneziaPort, peers, direct4, direct6, session.Embedded ? profile.Port : 0,
-                session.Embedded && profile.UsesUdp);
+                session.Embedded && profile.UsesUdp, ipv6Exit);
             log.Step("Установка маршрутов Windows");
-            session.routes.Install(i4, i6, peers);
+            session.routes.Install(i4, i6, ipv6Exit == null ? peers : peers.Concat(new[] { ipv6Exit.Address }).Distinct());
             log.Step("Проверка системного выхода TCP через Сингапур");
-            ConfirmExit(CheckExit(null, token, log, session.Embedded).GetAwaiter().GetResult(), log);
+            ConfirmExit(CheckExit(null, token, log).GetAwaiter().GetResult(), log);
             log.Step("Проверка системного выхода UDP через Сингапур");
             ConfirmRoutedUdp(token);
+            if (session.HasIpv6Exit)
+            {
+                log.Step("Проверка системного выхода IPv6 через Сингапур");
+                var result = CheckExit(null, token, log, ipv6: true).GetAwaiter().GetResult();
+                IPAddress address;
+                if (result == null || !IPAddress.TryParse(result.Address, out address) ||
+                    address.AddressFamily != AddressFamily.InterNetworkV6 || address.IsIPv4MappedToIPv6)
+                    throw new ProxyFailure("Cloudflare не подтвердил внешний адрес IPv6.");
+                if (result.Country != "SG")
+                    throw new ProxyFailure("Cloudflare не подтвердил выход IPv6 через Сингапур.");
+                log.Record("Выход IPv6 через Сингапур подтверждён.");
+            }
             token.ThrowIfCancellationRequested();
             return session;
         }
@@ -157,6 +196,16 @@ internal sealed class SystemTunnel : IDisposable
             log.Record("Незавершённое подключение очищено, Kill Switch SG VPN выключен.");
             throw;
         }
+    }
+
+    private static IPAddress ResolveCarrier(EmbeddedAmnezia profile, NetworkInterface directNetwork, CancellationToken token)
+    {
+        var peer = profile.ResolvePeer();
+        token.ThrowIfCancellationRequested();
+        var carrierNetwork = InternetInterface(peer.ToString());
+        if (carrierNetwork == null || carrierNetwork.Id != directNetwork.Id)
+            throw new ProxyFailure("До сервера туннеля нужен прямой маршрут через основной сетевой адаптер.");
+        return peer;
     }
 
     private static void SetTunMetric(string adapterName, int index4, int index6, CancellationToken token)
@@ -188,7 +237,7 @@ internal sealed class SystemTunnel : IDisposable
 
     internal static string Config(NetworkCredential credential, int amneziaPort, int checkPort, string adapter,
         string[] excludedSites = null, string directInterface = null, string siteCache = null,
-        NetworkCredential carrierLogin = null)
+        NetworkCredential carrierLogin = null, bool ipv4Only = false)
     {
         var inbounds = new List<object>();
         if (checkPort != 0)
@@ -203,6 +252,7 @@ internal sealed class SystemTunnel : IDisposable
             });
         var dnsServers = new List<object> { new { type = "https", tag = "sg-dns", server = "1.1.1.1", detour = "sg" } };
         var dnsRules = new List<object>();
+        string[] ipv6AddressQueries = { "AAAA", "HTTPS", "SVCB" };
         var routeRules = new List<object> { new { inbound = "sg-system", port = 53,
             ip_cidr = new[] { TunRoutes.Gateway4 + "/32", TunRoutes.Gateway6 + "/128" }, action = "hijack-dns" } };
         var outbounds = new List<object>();
@@ -227,9 +277,14 @@ internal sealed class SystemTunnel : IDisposable
             string[] suffixes = new[] { SiteExclusions.DirectDomainSuffix }.Concat(
                 domains.Select(domain => "." + domain)).ToArray();
             string[] siteInbounds = { "sg-system", "sg-probe" };
+            if (ipv4Only)
+                dnsRules.Add(new { domain = HttpRelay.CheckHost, query_type = ipv6AddressQueries, action = "predefined", rcode = "NOERROR" });
             dnsRules.Add(new { domain = HttpRelay.CheckHost, action = "route", server = "sg-dns" });
             dnsRules.Add(new { domain = domains, domain_suffix = suffixes, query_type = new[] { "A", "AAAA" },
                 action = "route", server = "sg-site-address", rewrite_ttl = 5 });
+            if (ipv4Only)
+                dnsRules.Add(new { domain = domains, domain_suffix = suffixes, query_type = new[] { "HTTPS", "SVCB" },
+                    action = "route", server = "sg-dns" });
             routeRules.Add(new { inbound = siteInbounds, domain = HttpRelay.CheckHost, action = "route", outbound = "sg" });
             routeRules.Add(new { inbound = siteInbounds, domain = domains, domain_suffix = suffixes, port = SiteExclusions.WebPorts,
                 action = "route", outbound = "sg-direct" });
@@ -242,6 +297,13 @@ internal sealed class SystemTunnel : IDisposable
             }
             outbounds.Add(new { type = "direct", tag = "sg-direct", bind_interface = directInterface,
                 domain_resolver = new { server = "sg-dns", strategy = "prefer_ipv4" } });
+        }
+        if (ipv4Only)
+        {
+            // HTTPS and SVCB may carry IPv6 address hints even when the AAAA answer is empty.
+            dnsRules.Add(new { query_type = ipv6AddressQueries, action = "predefined", rcode = "NOERROR" });
+            // Cached addresses and encrypted DNS can bypass the DNS rules. Reject before the SOCKS outbound.
+            routeRules.Add(new { ip_version = 6, action = "reject", no_drop = true });
         }
         var config = new Dictionary<string, object> {
             { "log", new { disabled = true } }, { "inbounds", inbounds },
@@ -350,11 +412,11 @@ internal sealed class SystemTunnel : IDisposable
     }
 
     internal static async Task<ExitInfo> CheckExit(string proxy, CancellationToken token, ConnectionLog log = null,
-        bool embedded = false)
+        bool ipv6 = false)
     {
         var clock = Stopwatch.StartNew();
         string phase = "ожидание HTTPS-ответа";
-        string host = embedded ? HttpRelay.CheckHost : CheckAddress;
+        string host = ipv6 ? Ipv6CheckHost : CheckAddress;
         if (log != null) log.Record("HTTPS-проверка Cloudflare " + host + ":443, тайм-аут 10 с.");
         var request = (HttpWebRequest)WebRequest.Create("https://" + host + "/cdn-cgi/trace?sg=" + Guid.NewGuid().ToString("N"));
         request.Proxy = proxy == null ? null : new WebProxy(proxy);
@@ -389,6 +451,9 @@ internal sealed class SystemTunnel : IDisposable
                 token.ThrowIfCancellationRequested();
                 if (log != null) log.Record("HTTPS-проверка: " + phase + ", прошло " + clock.ElapsedMilliseconds +
                     " мс" + (timeout.IsCancellationRequested ? ", истёк тайм-аут." : "."));
+                if (ipv6) throw new ProxyFailure(timeout.IsCancellationRequested ?
+                    "Истекло время проверки выхода IPv6. Проверьте профиль и доступность IPv6 на сервере." :
+                    "Не удалось проверить выход IPv6. Проверьте профиль и доступность IPv6 на сервере.", error);
                 throw new ProxyFailure(timeout.IsCancellationRequested ?
                     "Истекло время проверки внешнего IP через Amnezia и IPRoyal." :
                     "Не удалось проверить внешний IP по цепочке через Amnezia и IPRoyal.", error);

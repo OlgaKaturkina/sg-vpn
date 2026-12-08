@@ -18,7 +18,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.1.0")]
+[assembly: AssemblyFileVersion("2.0.3.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -36,12 +36,13 @@ internal sealed class SgWindow : Form
     private static readonly Color Ink = SgColors.Ink;
     private static readonly Color Muted = SgColors.Muted;
     private readonly DoubleBufferedPanel sidebar;
+    private readonly ConnectionSettingsDialog settings;
     private readonly Label state, detail, exit, endpoint, notice;
     private readonly SoftButton toggle, releaseLock, openBrowser, check, editCredentials, importTransport;
     private readonly SoftButton closeApp;
     private readonly SoftButton checkAntigravity, updateButton;
     private readonly FluentComboBox browserChoice, mode;
-    private readonly FluentComboBox countryChoice, protocolChoice;
+    private readonly FluentComboBox countryChoice, protocolChoice, vpnExitChoice;
     private readonly DoubleBufferedPanel browserPanel, transportPanel;
     private readonly Label transportHint;
     private readonly CheckBox singaporeTimeZone;
@@ -81,11 +82,12 @@ internal sealed class SgWindow : Form
 
     private bool SystemMode { get { return mode.SelectedIndex > 0; } }
     private bool EmbeddedMode { get { return mode.SelectedIndex == 1; } }
+    private Form SettingsOwner { get { return settings.Visible ? (Form)settings : this; } }
 
     internal SgWindow(bool connectSystem = false, bool connectHttp = false, bool legacy = false)
     {
         Text = "SG VPN";
-        ClientSize = new Size(800, 686);
+        ClientSize = new Size(800, 526);
         FormBorderStyle = FormBorderStyle.FixedSingle;
         StartPosition = FormStartPosition.CenterScreen;
         MaximizeBox = false;
@@ -99,7 +101,7 @@ internal sealed class SgWindow : Form
 
         sidebar = new DoubleBufferedPanel { BackColor = Paper, ForeColor = Ink };
         sidebar.Paint += PaintSidebar;
-        Add(this, sidebar, 0, 0, 276, 686);
+        Add(this, sidebar, 0, 0, 276, 526);
 
         var mark = new PictureBox { Image = Symbols.Brand(88), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Paper };
         Add(sidebar, mark, 22, 20, 44, 44);
@@ -110,79 +112,83 @@ internal sealed class SgWindow : Form
         subtitle.Font = SgFonts.Text(9f);
         subtitle.ForeColor = Muted;
         subtitle.BackColor = Paper;
+        var version = Label(sidebar, "Версия " + ReleaseUpdate.InstalledVersion.ToString(3), 76, 67, 180, 20);
+        version.Font = SgFonts.Text(9f);
+        version.ForeColor = Muted;
+        version.BackColor = Paper;
 
         state = Label(sidebar, "", 36, 146, 204, 34);
         state.Font = SgFonts.Display(14f);
         state.BackColor = SgColors.White;
         state.ForeColor = Ink;
-        detail = Label(sidebar, "", 36, 184, 204, 182);
+        detail = Label(sidebar, "", 36, 184, 204, 96);
         detail.Font = SgFonts.Text(9.5f);
         detail.ForeColor = Muted;
         detail.BackColor = SgColors.White;
+        detail.AutoEllipsis = true;
 
-        toggle = Button(sidebar, "Подключить", "power", 36, 384, 204, 46, true);
+        toggle = Button(sidebar, "Подключить", "power", 36, 288, 204, 46, true);
         toggle.BackdropColor = SgColors.White;
         toggle.Click += Toggle;
         AcceptButton = toggle;
 
-        releaseLock = Button(sidebar, "Снять блокировку", "unlock", 20, 488, 236, 40, false);
+        releaseLock = Button(sidebar, "Снять блокировку", "unlock", 20, 380, 236, 40, false);
         releaseLock.AccessibleDescription = "Останавливает системный режим SG VPN и снимает его Kill Switch.";
         releaseLock.Click += ReleaseNetworkLock;
 
-        updateButton = Button(sidebar, "Проверить обновления", "update", 20, 538, 236, 40, false);
+        updateButton = Button(sidebar, "Проверить обновления", "update", 20, 426, 236, 40, false);
         updateButton.Click += async delegate
         {
             if (availableUpdate == null) await CheckForUpdate(true);
             else await InstallUpdate();
         };
 
-        closeApp = Button(sidebar, "Закрыть", "close", 20, 588, 236, 38, false);
+        closeApp = Button(sidebar, "Закрыть", "close", 20, 472, 236, 38, false);
         closeApp.Variant = ButtonVariant.Subtle;
         closeApp.AccessibleDescription = "Отключает SG VPN, снимает его Kill Switch и завершает приложение.";
         closeApp.Click += delegate { ExitApplication(); };
 
-        var heading = Label(this, "Подключение", 298, 20, 236, 38);
-        heading.Font = SgFonts.Display(18.5f);
+        var heading = Label(this, "Подключение", 298, 20, 150, 38);
+        heading.Font = SgFonts.Display(16f);
         heading.BackColor = Paper;
-        var sites = Button(this, "Исключения для сайтов", "sites", 548, 22, 228, 36, false);
+        settings = new ConnectionSettingsDialog();
+        var openSettings = Button(this, "Настройки", "gear", 449, 22, 106, 36, false);
+        openSettings.Click += delegate { settings.ShowDialog(this); };
+        var sites = Button(this, "Исключения для сайтов", "sites", 562, 22, 214, 36, false);
         sites.Click += delegate { using (var dialog = new SiteExclusionsDialog()) dialog.ShowDialog(this); };
 
-        var modeLabel = Label(this, "Режим", 314, 95, 84, 24);
+        var modeLabel = Label(settings, "Режим", 38, 81, 84, 24);
         modeLabel.Font = SgFonts.Semibold(10f);
         modeLabel.ForeColor = Ink;
         modeLabel.BackColor = SgColors.White;
         mode = new FluentComboBox { AccessibleName = "Режим подключения", Font = SgFonts.Text(9.5f), BackdropColor = SgColors.White };
         mode.Items.AddRange(new object[] { "Браузер и HTTP-прокси", "Все приложения · встроенный туннель", "Все приложения · прокси AmneziaVPN" });
-        Add(this, mode, 404, 90, 354, 32);
-        upstream = Label(this, "", 314, 145, 444, 22);
+        Add(settings, mode, 128, 76, 354, 32);
+        upstream = Label(settings, "", 38, 131, 444, 22);
         upstream.Font = SgFonts.Text(9f);
         upstream.ForeColor = Muted;
         upstream.BackColor = SgColors.White;
-        editCredentials = Button(this, "Учётные данные IPRoyal", "key", 314, 174, 248, 40, false);
+        editCredentials = Button(settings, "Учётные данные IPRoyal", "key", 38, 160, 248, 40, false);
         editCredentials.BackdropColor = SgColors.White;
         editCredentials.Click += delegate { EditCredentials(); };
-        importTransport = Button(this, "Импорт профиля", "import", 572, 174, 186, 40, false);
+        importTransport = Button(settings, "Импорт профиля", "import", 296, 160, 186, 40, false);
         importTransport.BackdropColor = SgColors.White;
         importTransport.Click += delegate { ImportTransport(); };
 
         browserPanel = new DoubleBufferedPanel { BackColor = SgColors.White, ForeColor = Ink };
         transportPanel = new DoubleBufferedPanel { BackColor = SgColors.White, ForeColor = Ink };
-        Add(this, browserPanel, 312, 254, 448, 120);
-        Add(this, transportPanel, 312, 254, 448, 120);
+        Add(this, browserPanel, 312, 276, 448, 104);
+        Add(settings, transportPanel, 36, 240, 448, 184);
 
         var browserTitle = Label(browserPanel, "Браузер", 2, 4, 444, 22);
         browserTitle.Font = SgFonts.Semibold(10.5f);
         browserTitle.BackColor = SgColors.White;
-        var browserHint = Label(browserPanel, "Отдельный профиль доступен в режиме HTTP-прокси.", 2, 28, 444, 22);
-        browserHint.Font = SgFonts.Text(9f);
-        browserHint.ForeColor = Muted;
-        browserHint.BackColor = SgColors.White;
         browserChoice = new FluentComboBox { AccessibleName = "Браузер SG VPN", Font = SgFonts.Text(9.5f), BackdropColor = SgColors.White };
-        Add(browserPanel, browserChoice, 2, 60, 186, 34);
+        Add(browserPanel, browserChoice, 2, 40, 186, 34);
         if (BrowserSession.Find(true) != null) browserChoice.Items.Add("Microsoft Edge");
         if (BrowserSession.Find(false) != null) browserChoice.Items.Add("Google Chrome");
         if (browserChoice.Items.Count > 0) browserChoice.SelectedIndex = 0;
-        openBrowser = Button(browserPanel, "Открыть браузер", "browser", 198, 58, 248, 38, false);
+        openBrowser = Button(browserPanel, "Открыть браузер", "browser", 198, 38, 248, 38, false);
         openBrowser.BackdropColor = SgColors.White;
         openBrowser.Click += delegate { OpenBrowser(); };
         browserChoice.SelectedIndexChanged += delegate { RefreshControls(); };
@@ -204,33 +210,41 @@ internal sealed class SgWindow : Form
         countryChoice.SelectedIndexChanged += delegate { if (!fillingProfiles) FillProtocols(null); };
         protocolChoice.SelectedIndexChanged += delegate { if (!fillingProfiles) UpdateTransportHint(); };
 
+        var vpnExitLabel = Label(transportPanel, "Выход через VPN", 2, 112, 444, 22);
+        vpnExitLabel.Font = SgFonts.Semibold(9.5f);
+        vpnExitLabel.BackColor = SgColors.White;
+        vpnExitChoice = new FluentComboBox { AccessibleName = "Выход через VPN", AccessibleDescription = "По умолчанию VPN использует IPv4 через IPRoyal. Для IPv6 выберите импортированный сингапурский профиль с рабочим IPv6.", Font = SgFonts.Text(9.5f), BackdropColor = SgColors.White };
+        Add(transportPanel, vpnExitChoice, 2, 138, 444, 34);
+        vpnExitChoice.SelectedIndexChanged += delegate { SaveIpv6Choice(); };
+
         singaporeTimeZone = new CheckBox
         {
             Text = "Часовой пояс Windows — Сингапур на время VPN",
             Font = SgFonts.Text(9f), BackColor = Paper,
             AccessibleDescription = "Меняет часовой пояс Windows и часы на панели задач. При отключении возвращает исходный пояс."
         };
-        Add(this, singaporeTimeZone, 314, 392, 444, 24);
+        singaporeTimeZone.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
+        Add(settings, singaporeTimeZone, 38, 442, 444, 24);
         singaporeTimeZone.CheckedChanged += delegate { SaveTimeZonePreference(); };
 
-        Section("Внешний IP", 448);
-        check = Button(this, "Проверить IP", "refresh", 582, 442, 176, 36, false);
+        Section("Внешний IP", 96);
+        check = Button(this, "Проверить IP", "refresh", 582, 90, 176, 36, false);
         check.BackdropColor = SgColors.White;
         check.Click += CheckIp;
-        exit = Label(this, "Появится после подключения", 314, 488, 444, 28);
+        exit = Label(this, "Появится после подключения", 314, 136, 444, 28);
         exit.Font = SgFonts.Text(10f);
         exit.ForeColor = Muted;
         exit.BackColor = SgColors.White;
-        endpoint = Label(this, "", 314, 520, 444, 22);
+        endpoint = Label(this, "", 314, 168, 444, 22);
         endpoint.Font = SgFonts.Mono(8.5f);
         endpoint.ForeColor = Muted;
         endpoint.BackColor = SgColors.White;
-        notice = Label(this, "", 314, 546, 444, 46);
+        notice = Label(this, "", 314, 194, 444, 46);
         notice.Font = SgFonts.Text(9f);
         notice.ForeColor = Muted;
         notice.BackColor = SgColors.White;
 
-        checkAntigravity = Button(this, "Проверить DNS и Antigravity", "activity", 296, 618, 480, 46, false);
+        checkAntigravity = Button(this, "Проверить DNS и Antigravity", "activity", 296, 276, 480, 46, false);
         checkAntigravity.Variant = ButtonVariant.ActionRow;
         checkAntigravity.ShowChevron = true;
         checkAntigravity.Click += ShowAntigravityDiagnostics;
@@ -313,6 +327,7 @@ internal sealed class SgWindow : Form
         Disposed += delegate
         {
             if (updateOperation != null) updateOperation.Cancel();
+            settings.Dispose();
             trayIcon.Dispose();
             trayMenu.Dispose();
             monitor.Dispose();
@@ -337,7 +352,7 @@ internal sealed class SgWindow : Form
         {
             if (!IsTimeZoneError(error)) throw;
             timeZoneReady = false;
-            MessageBox.Show(this, "Не удалось прочитать настройку часового пояса. " + error.Message,
+            MessageBox.Show(SettingsOwner, "Не удалось прочитать настройку часового пояса. " + error.Message,
                 "Часовой пояс Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally { loadingTimeZone = false; }
@@ -354,7 +369,7 @@ internal sealed class SgWindow : Form
         catch (Exception error)
         {
             if (!IsTimeZoneError(error)) throw;
-            MessageBox.Show(this, "Не удалось сохранить настройку часового пояса. " + error.Message,
+            MessageBox.Show(SettingsOwner, "Не удалось сохранить настройку часового пояса. " + error.Message,
                 "Часовой пояс Windows", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             LoadTimeZonePreference();
         }
@@ -389,7 +404,7 @@ internal sealed class SgWindow : Form
         if (exitRequested) return;
         Show();
         WindowState = FormWindowState.Normal;
-        Activate();
+        SettingsOwner.Activate();
         trayIcon.Visible = false;
     }
 
@@ -397,6 +412,7 @@ internal sealed class SgWindow : Form
     {
         if (exitRequested) return;
         exitRequested = true;
+        if (settings.Visible) settings.Close();
         Close();
     }
 
@@ -512,13 +528,8 @@ internal sealed class SgWindow : Form
     {
         base.OnPaint(e);
         var g = e.Graphics;
-        SgPaint.DrawCard(g, new Rectangle(296, 78, 480, 152), 8);
-        using (var rule = new Pen(SgColors.Rule, 1f))
-        {
-            g.DrawLine(rule, 314, 134, 758, 134);
-        }
-        SgPaint.DrawCard(g, new Rectangle(296, 244, 480, 140), 8);
-        SgPaint.DrawCard(g, new Rectangle(296, 430, 480, 174), 8);
+        SgPaint.DrawCard(g, new Rectangle(296, 78, 480, 174), 8);
+        if (browserPanel.Visible) SgPaint.DrawCard(g, new Rectangle(296, 266, 480, 124), 8);
     }
 
     private void PaintSidebar(object sender, PaintEventArgs e)
@@ -527,10 +538,10 @@ internal sealed class SgWindow : Form
         using (var rule = new Pen(SgColors.Rule, 1f))
         {
             g.DrawLine(rule, sidebar.Width - 1, 0, sidebar.Width - 1, sidebar.Height);
-            g.DrawLine(rule, 20, 472, 256, 472);
+            g.DrawLine(rule, 20, 364, 256, 364);
         }
 
-        var heroCard = new Rectangle(20, 88, 236, 360);
+        var heroCard = new Rectangle(20, 88, 236, 262);
         SgPaint.DrawCard(g, heroCard, 8);
         SgPaint.DrawSingaporeTopBar(g, heroCard, 8);
 
@@ -607,7 +618,7 @@ internal sealed class SgWindow : Form
             "HTTP-прокси  " + HttpRelay.UpstreamAddress + ":" + HttpRelay.UpstreamPort;
         notice.Text = SystemMode ? "Системный режим может запросить права администратора Windows." : "";
         SetStatus("Отключено", EmbeddedMode
-            ? (SelectedTransport() == null ? "Импортируйте профиль для первого подключения." : "Выберите страну и протокол, затем подключитесь.")
+            ? (SelectedTransport() == null ? "Импортируйте профиль в настройках." : "Страну и протокол можно выбрать в настройках.")
             : SystemMode ? "При подключении SG VPN запустит локальный прокси Amnezia Premium." :
             "Подключите прокси для браузера и приложений с настройкой HTTP-прокси.", StatusTone.Idle);
         RefreshControls();
@@ -656,7 +667,7 @@ internal sealed class SgWindow : Form
                 if (saved != null) dialog.SetSavedProfile(saved.UserName, Credentials.Profile);
             }
             catch (Win32Exception) { }
-            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            if (dialog.ShowDialog(SettingsOwner) != DialogResult.OK) return;
         }
         PresentMode();
         SetStatus("Отключено", "Учётные данные сохранены. Можно подключиться.", StatusTone.Idle);
@@ -689,7 +700,53 @@ internal sealed class SgWindow : Form
             if (countryChoice.SelectedIndex < 0 && countryChoice.Items.Count != 0) countryChoice.SelectedIndex = 0;
         }
         finally { fillingProfiles = false; }
+        FillIpv6Choices();
         FillProtocols(selected == null ? null : selected.Protocol);
+    }
+
+    private sealed class Ipv6ProfileChoice
+    {
+        internal readonly string Id, Caption;
+        internal Ipv6ProfileChoice(string id, string caption) { Id = id; Caption = caption; }
+        public override string ToString() { return Caption; }
+    }
+
+    private void FillIpv6Choices()
+    {
+        fillingProfiles = true;
+        try
+        {
+            vpnExitChoice.Items.Clear();
+            vpnExitChoice.Items.Add(new Ipv6ProfileChoice(null, "Только IPv4 через VPN"));
+            foreach (var profile in catalog.Profiles)
+                vpnExitChoice.Items.Add(new Ipv6ProfileChoice(profile.Id, "IPv4 IPRoyal + IPv6 · " + profile.Country + " · " + profile.Protocol));
+            if (!String.IsNullOrEmpty(catalog.Ipv6ProfileId) &&
+                !catalog.Profiles.Any(profile => profile.Id == catalog.Ipv6ProfileId))
+                vpnExitChoice.Items.Add(new Ipv6ProfileChoice(catalog.Ipv6ProfileId, "Сохранённый профиль недоступен"));
+            vpnExitChoice.SelectedIndex = 0;
+            for (int i = 1; i < vpnExitChoice.Items.Count; i++)
+                if (((Ipv6ProfileChoice)vpnExitChoice.Items[i]).Id == catalog.Ipv6ProfileId) vpnExitChoice.SelectedIndex = i;
+        }
+        finally { fillingProfiles = false; }
+    }
+
+    private void SaveIpv6Choice()
+    {
+        if (fillingProfiles || catalog == null || profileError != null || vpnExitChoice.SelectedItem == null) return;
+        string previous = catalog.Ipv6ProfileId;
+        try
+        {
+            catalog.Ipv6ProfileId = ((Ipv6ProfileChoice)vpnExitChoice.SelectedItem).Id;
+            profileStore.Save(catalog);
+        }
+        catch (Exception error)
+        {
+            if (!(error is IOException || error is UnauthorizedAccessException || error is CryptographicException)) throw;
+            catalog.Ipv6ProfileId = previous;
+            FillIpv6Choices();
+            MessageBox.Show(SettingsOwner, "Не удалось сохранить выбор выхода IPv6.", "Выход через VPN",
+                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
     }
 
     private void FillProtocols(string preferred)
@@ -725,19 +782,26 @@ internal sealed class SgWindow : Form
     private bool ImportTransport()
     {
         if (profileError != null) LoadTransportProfiles();
-        if (profileError != null) { SetStatus("Ошибка профилей", profileError, StatusTone.Error); return false; }
+        if (profileError != null)
+        {
+            SetStatus("Ошибка профилей", profileError, StatusTone.Error);
+            if (settings.Visible)
+                MessageBox.Show(settings, profileError, "Импорт профиля", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+        var owner = SettingsOwner;
         using (var dialog = new TransportProfileDialog(countryChoice.SelectedItem as string))
         {
-            while (dialog.ShowDialog(this) == DialogResult.OK)
+            while (dialog.ShowDialog(owner) == DialogResult.OK)
             {
                 try
                 {
-                    var newCatalog = new TransportCatalog { Profiles = catalog.Profiles.ToList(), SelectedId = catalog.SelectedId };
+                    var newCatalog = new TransportCatalog { Profiles = catalog.Profiles.ToList(), SelectedId = catalog.SelectedId, Ipv6ProfileId = catalog.Ipv6ProfileId };
                     string name = dialog.CountryName;
                     string protocol = dialog.ProtocolName;
                     bool replace = catalog.Find(name, protocol) != null;
                     var imported = newCatalog.Add(name, protocol, dialog.Configuration);
-                    if (replace && MessageBox.Show(this, "Заменить сохранённый профиль для этой страны и протокола?",
+                    if (replace && MessageBox.Show(owner, "Заменить сохранённый профиль для этой страны и протокола?",
                         "Замена профиля", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return false;
                     profileStore.Save(newCatalog);
                     catalog = newCatalog;
@@ -745,12 +809,12 @@ internal sealed class SgWindow : Form
                     SetStatus("Отключено", "Профиль сохранён. Можно подключиться.", StatusTone.Idle);
                     return true;
                 }
-                catch (ProxyFailure error) { MessageBox.Show(this, error.Message, "Импорт профиля", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+                catch (ProxyFailure error) { MessageBox.Show(owner, error.Message, "Импорт профиля", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
                 catch (Exception error)
                 {
                     if (!(error is IOException || error is UnauthorizedAccessException ||
                         error is CryptographicException || error is DecoderFallbackException)) throw;
-                    MessageBox.Show(this, "Не удалось прочитать конфигурацию или сохранить защищённый профиль.",
+                    MessageBox.Show(owner, "Не удалось прочитать конфигурацию или сохранить защищённый профиль.",
                         "Импорт профиля", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }
@@ -790,12 +854,22 @@ internal sealed class SgWindow : Form
             return;
         }
         TransportProfile carrier = null;
+        TransportProfile ipv6Profile = null;
         if (embedded)
         {
             log.Step("Выбор входного профиля");
             if (SelectedTransport() == null && !ImportTransport()) return;
             carrier = SelectedTransport();
             if (carrier == null) return;
+            if (!String.IsNullOrEmpty(catalog.Ipv6ProfileId))
+            {
+                ipv6Profile = catalog.Profiles.FirstOrDefault(profile => profile.Id == catalog.Ipv6ProfileId);
+                if (ipv6Profile == null)
+                {
+                    ShowFailure("Выберите доступный профиль выхода IPv6.", log, new ProxyFailure("Профиль выхода IPv6 отсутствует."));
+                    return;
+                }
+            }
             try
             {
                 catalog.SelectedId = carrier.Id;
@@ -844,7 +918,10 @@ internal sealed class SgWindow : Form
                 var started = await Task.Run(() =>
                 {
                     if (embedded) log.Step("Чтение защищённого профиля " + carrier.Protocol);
-                    return SystemTunnel.Start(secrets, operation.Token, excludedSites, log, embedded ? carrier.GetConnection() : null);
+                    var connection = embedded ? carrier.GetConnection() : null;
+                    var ipv6Connection = ipv6Profile == null ? null :
+                        ipv6Profile.Id == carrier.Id ? connection : ipv6Profile.GetConnection();
+                    return SystemTunnel.Start(secrets, operation.Token, excludedSites, log, connection, ipv6Connection);
                 });
                 if (operation.IsCancellationRequested) { started.Dispose(); operation.Token.ThrowIfCancellationRequested(); }
                 tunnel = started;
@@ -918,7 +995,7 @@ internal sealed class SgWindow : Form
         try
         {
             bool system = tunnel != null;
-            var result = system ? await SystemTunnel.CheckExit(null, operation.Token, log, tunnel.Embedded) : await relay.CheckExit(operation.Token);
+            var result = system ? await SystemTunnel.CheckExit(null, operation.Token, log) : await relay.CheckExit(operation.Token);
             operation.Token.ThrowIfCancellationRequested();
             if (system) SystemTunnel.ConfirmExit(result, log);
             ShowExit(result);
@@ -950,7 +1027,7 @@ internal sealed class SgWindow : Form
     {
         try
         {
-            var result = await SystemTunnel.CheckExit(null, CancellationToken.None, null, current.Embedded);
+            var result = await SystemTunnel.CheckExit(null, CancellationToken.None);
             if (tunnel != current || pending != null || ipCheck != null) return;
             SystemTunnel.ConfirmExit(result);
             exitFailures = 0;
@@ -985,15 +1062,16 @@ internal sealed class SgWindow : Form
             throw new ProxyFailure("IPRoyal вернул " + result.Address + ". Ожидался " + HttpRelay.UpstreamAddress + ".");
         verified = result;
         interrupted = false;
-        SetStatus("Подключено", tunnel != null ? "Системный трафик TCP и UDP идёт через Amnezia и IPRoyal." :
-            "Откройте браузер SG VPN. При отключении его окна закроются.", StatusTone.Connected);
+        SetStatus("Подключено", tunnel != null
+            ? (tunnel.HasIpv6Exit ? "IPv4 идёт через IPRoyal, IPv6 — через выбранный профиль." : "Системный трафик IPv4 идёт через Amnezia и IPRoyal.")
+            : "Откройте браузер SG VPN. При отключении его окна закроются.", StatusTone.Connected);
         exit.Text = result.Address + (result.Country == "SG" ? " · Сингапур" : result.Country == null ? "" : " · " + result.Country);
         exit.Font = SgFonts.Semibold(11f);
         exit.ForeColor = Ink;
         endpoint.Text = tunnel != null ? (tunnel.Embedded ? "TUN SG VPN · " + SelectedTransport().Protocol :
             "TUN SG VPN · Amnezia 127.0.0.1:" + tunnel.AmneziaPort) :
             "Локальный HTTP-прокси  " + relay.Address;
-        notice.Text = tunnel != null ? "Kill Switch включён." :
+        notice.Text = tunnel != null ? (tunnel.HasIpv6Exit ? "IPv4 · IPRoyal. IPv6 · отдельный выход. Kill Switch включён." : "Только IPv4 через VPN. Kill Switch включён.") :
             result.Country == "SG" ? "Страна по данным Cloudflare." : "Сингапур не подтверждён по данным Cloudflare.";
     }
 
@@ -1126,8 +1204,10 @@ internal sealed class SgWindow : Form
         importTransport.Visible = EmbeddedMode;
         importTransport.Enabled = !active && !busy && tunnel == null;
         editCredentials.Width = EmbeddedMode ? 248 : 444;
-        browserPanel.Visible = !EmbeddedMode;
-        transportPanel.Visible = EmbeddedMode;
+        browserPanel.Visible = !SystemMode;
+        checkAntigravity.Top = SystemMode ? browserPanel.Top : browserPanel.Bottom + 22;
+        settings.SetTransportVisible(transportPanel, EmbeddedMode);
+        vpnExitChoice.Enabled = EmbeddedMode && !active && !busy && tunnel == null && profileError == null;
         countryChoice.Enabled = !active && !busy && tunnel == null && countryChoice.Items.Count != 0;
         protocolChoice.Enabled = !active && !busy && tunnel == null && protocolChoice.Items.Count != 0;
         mode.Enabled = !active && !busy && tunnel == null;

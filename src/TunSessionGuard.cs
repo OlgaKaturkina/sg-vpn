@@ -17,7 +17,8 @@ internal sealed class TunSessionGuard : IDisposable
     private IntPtr engine;
 
     internal TunSessionGuard(int index4, int index6, string carrierEngine, string tunnelEngine, int proxyPort,
-        IEnumerable<IPAddress> carrierPeers, int direct4, int direct6, int embeddedPort = 0, bool carrierUsesUdp = true)
+        IEnumerable<IPAddress> carrierPeers, int direct4, int direct6, int embeddedPort = 0, bool carrierUsesUdp = true,
+        TunnelEndpoint ipv6Exit = null)
     {
         CheckLayout();
         var session = new Session { Flags = 1, Timeout = 4500, Display = new Display { Name = "SG VPN Kill Switch session" } };
@@ -47,10 +48,11 @@ internal sealed class TunSessionGuard : IDisposable
                         Add(sublayer.Key, v6 ? Connect6 : Connect4, "Amnezia transport", Permit, 14,
                             carrier, address, Number(Protocol, 1, 6));
                     else
-                        Add(sublayer.Key, v6 ? Connect6 : Connect4, "Встроенный туннель SG VPN", Permit, 14,
-                            carrier, address, Number(Protocol, 1, carrierUsesUdp ? 17 : 6), Number(RemotePort, 2, embeddedPort),
-                            Number(InterfaceIndex, 3, v6 ? direct6 : direct4));
+                        AllowEmbeddedPeer(sublayer.Key, carrier, address, v6, embeddedPort, carrierUsesUdp, direct4, direct6);
                 }
+                if (ipv6Exit != null)
+                    AllowEmbeddedPeer(sublayer.Key, carrier, buffers.Network(ipv6Exit.Address + "/32"), false,
+                        ipv6Exit.Port, ipv6Exit.UsesUdp, direct4, direct6);
 
                 foreach (var family in new[] { Connect4, Connect6 })
                 {
@@ -66,6 +68,14 @@ internal sealed class TunSessionGuard : IDisposable
             Check(FwpmTransactionCommit0(engine));
         }
         catch { Dispose(); throw; }
+    }
+
+    private void AllowEmbeddedPeer(Guid scope, Condition carrier, Condition address, bool v6, int port, bool udp,
+        int direct4, int direct6)
+    {
+        Add(scope, v6 ? Connect6 : Connect4, "Встроенный туннель SG VPN", Permit, 14,
+            carrier, address, Number(Protocol, 1, udp ? 17 : 6), Number(RemotePort, 2, port),
+            Number(InterfaceIndex, 3, v6 ? direct6 : direct4));
     }
 
     private void AllowDirectSites(Guid scope, Guid layer, int index, Condition tunnel)

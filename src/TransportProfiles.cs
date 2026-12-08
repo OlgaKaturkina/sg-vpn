@@ -28,6 +28,7 @@ internal sealed class TransportCatalog
 {
     public List<TransportProfile> Profiles { get; set; }
     public string SelectedId { get; set; }
+    public string Ipv6ProfileId { get; set; }
 
     public TransportCatalog() { Profiles = new List<TransportProfile>(); }
 

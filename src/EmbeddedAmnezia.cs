@@ -290,9 +290,41 @@ internal sealed class EmbeddedAmnezia
         return ip;
     }
 
-    internal string MakeConfig(IPAddress peer, string directInterface, int port, NetworkCredential local, NetworkCredential iproyal)
+    internal string MakeConfig(IPAddress peer, string directInterface, int port, NetworkCredential local,
+        NetworkCredential iproyal, EmbeddedAmnezia ipv6Profile = null, IPAddress ipv6Peer = null)
+    {
+        var proxies = new List<Dictionary<string, object>> {
+            MakeOutbound(peer, directInterface, "SG-Amnezia"),
+            new Dictionary<string, object> {
+                { "name", "SG-IPRoyal" }, { "type", "socks5" }, { "server", HttpRelay.UpstreamAddress },
+                { "port", SystemTunnel.SocksPort }, { "username", iproyal.UserName }, { "password", iproyal.Password },
+                { "udp", true }, { "dialer-proxy", "SG-Amnezia" }
+            }
+        };
+        var rules = new List<string>();
+        if (ipv6Profile != null)
+        {
+            if (ReferenceEquals(ipv6Profile, this))
+                rules.Add("IP-CIDR6,::/0,SG-Amnezia,no-resolve");
+            else
+            {
+                proxies.Add(ipv6Profile.MakeOutbound(ipv6Peer, directInterface, "SG-IPv6"));
+                rules.Add("IP-CIDR6,::/0,SG-IPv6,no-resolve");
+            }
+        }
+        rules.Add("MATCH,SG-IPRoyal");
+        return new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
+            { "mode", "rule" }, { "log-level", "silent" }, { "allow-lan", false },
+            { "bind-address", "127.0.0.1" }, { "socks-port", port },
+            { "authentication", new[] { local.UserName + ":" + local.Password } },
+            { "proxies", proxies }, { "rules", rules }
+        });
+    }
+
+    private Dictionary<string, object> MakeOutbound(IPAddress peer, string directInterface, string name)
     {
         var carrier = new Dictionary<string, object>(Outbound);
+        carrier["name"] = name;
         if (UsesUdp)
         {
             var remote = new Dictionary<string, object>(((Dictionary<string, object>[])carrier["peers"])[0]);
@@ -301,17 +333,7 @@ internal sealed class EmbeddedAmnezia
         }
         else carrier["server"] = peer.ToString();
         if (directInterface != null) carrier["interface-name"] = directInterface;
-        return new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
-            { "mode", "rule" }, { "log-level", "silent" }, { "allow-lan", false },
-            { "bind-address", "127.0.0.1" }, { "socks-port", port },
-            { "authentication", new[] { local.UserName + ":" + local.Password } },
-            { "proxies", new object[] { carrier, new Dictionary<string, object> {
-                { "name", "SG-IPRoyal" }, { "type", "socks5" }, { "server", HttpRelay.UpstreamAddress },
-                { "port", SystemTunnel.SocksPort }, { "username", iproyal.UserName }, { "password", iproyal.Password },
-                { "udp", true }, { "dialer-proxy", "SG-Amnezia" }
-            } } },
-            { "rules", new[] { "MATCH,SG-IPRoyal" } }
-        });
+        return carrier;
     }
 
     internal static Process Launch(BrowserSession job, int socksPort, string config, CancellationToken token)
