@@ -847,12 +847,30 @@ internal static class NetworkChecks
 
     private static void CheckSiteExclusions()
     {
-        string[] sites = SiteExclusions.Parse("HTTPS://Example.test/page\r\n*.second.test\nexample.test.\nпример.рф");
+        string[] sites = SiteExclusions.Parse("HTTPS://Example.test/page?view=work\r\n*.second.test\nexample.test.\nпример.рф");
         Assert(sites.SequenceEqual(new[] { "example.test", "second.test", "xn--e1afmkfd.xn--p1ai" }), "Site normalization or deduplication failed.");
         Assert(SiteExclusions.IsDirect(sites, new Uri("https://sub.example.test/")), "A selected subdomain was not excluded.");
         Assert(!SiteExclusions.IsDirect(sites, new Uri("https://other-example.test/")) &&
             !SiteExclusions.IsDirect(sites, new Uri("https://example.test:8080/")) &&
             !SiteExclusions.IsDirect(new[] { "cloudflare.com" }, new Uri(HttpRelay.CheckUrl)), "Exclusions captured extra traffic.");
+        string[] mapped = SiteExclusions.Parse(
+            "Portal.Example.test. = 10.0.0.24\nportal.example.test=10.0.0.24\nother.test = FD00:0::24\nexample.test");
+        Assert(mapped.SequenceEqual(new[] { "portal.example.test = 10.0.0.24", "other.test = fd00::24", "example.test" }),
+            "Site IP overrides were not normalized and deduplicated.");
+        var internalAddresses = SiteExclusions.InternalAddresses(mapped);
+        Assert(internalAddresses["portal.example.test"].Equals(IPAddress.Parse("10.0.0.24")) &&
+            internalAddresses["other.test"].Equals(IPAddress.Parse("fd00::24")) &&
+            !internalAddresses.ContainsKey("sub.portal.example.test"), "Site IP overrides were not exact host matches.");
+        foreach (string invalidOverride in new[] { "*.portal.test=10.0.0.24", "https://portal.test=10.0.0.24",
+            "portal.test=198.51.100.24", "portal.test=10.0.0.24:443", "portal.test=10.0.0.0/8",
+            "portal.test=127.0.0.1", "portal.test=::ffff:10.0.0.24", "portal.test=fd00::1%3",
+            "portal.test=10.0.0.24\nportal.test=10.0.0.25", HttpRelay.CheckHost + "=10.0.0.24" })
+        {
+            bool rejected = false;
+            try { SiteExclusions.Parse(invalidOverride); }
+            catch (ProxyFailure) { rejected = true; }
+            Assert(rejected, "An invalid site IP override was accepted.");
+        }
         var addresses = SiteExclusions.Parse("10.0.14.31\n198.51.100.9/24\n2001:db8::5");
         Assert(addresses.SequenceEqual(new[] { "10.0.14.31/32", "198.51.100.0/24", "2001:db8::5/128" }) &&
             SiteExclusions.IsDirect(addresses, new Uri("https://[2001:db8::5]/")) &&
@@ -974,7 +992,8 @@ internal static class NetworkChecks
             string loopback = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback).Name;
             var serializer = new JavaScriptSerializer();
             var config = serializer.Deserialize<Dictionary<string, object>>(SystemTunnel.Config(
-                credential, 10808, 0, null, new[] { "example.test", "cloudflare.com", "127.0.0.1/32" }, loopback, null, null, ipv4Only));
+                credential, 10808, 0, null, new[] { "example.test", "cloudflare.com", "127.0.0.1/32",
+                    "portal.example.test = 10.0.0.24" }, loopback, null, null, ipv4Only));
             config["inbounds"] = new object[] {
                 new { type = "direct", tag = "sg-dns-fixture", listen = "127.0.0.1", listen_port = dnsPort,
                     network = "udp", override_address = TunRoutes.Gateway4, override_port = 53 },
@@ -985,7 +1004,7 @@ internal static class NetworkChecks
             servers[0] = new { type = "hosts", tag = "sg-dns", predefined = new Dictionary<string, string> {
                 { "sub.example.test", "127.0.0.1" }, { "other-example.test", "127.0.0.1" },
                 { "auth.gitverse.ru", "127.0.0.1" }, { "gitverse.ru.unrelated.test", "127.0.0.1" },
-                { HttpRelay.CheckHost, "127.0.0.1" }
+                { HttpRelay.CheckHost, "127.0.0.1" }, { "portal.example.test", "127.0.0.2" }
             } };
             var outbounds = (System.Collections.ArrayList)config["outbounds"];
             outbounds[0] = ipv4Only
@@ -994,7 +1013,14 @@ internal static class NetworkChecks
             var route = (Dictionary<string, object>)config["route"];
             var rules = (System.Collections.ArrayList)route["rules"];
             ((Dictionary<string, object>)rules[0])["inbound"] = "sg-dns-fixture";
-            ((Dictionary<string, object>)rules[2])["port"] = sitePort;
+            var directRules = rules.Cast<Dictionary<string, object>>().Where(rule =>
+                rule.ContainsKey("outbound") && (string)rule["outbound"] == "sg-direct").ToArray();
+            directRules.Single(rule => rule.ContainsKey("domain_suffix"))["port"] = sitePort;
+            var mappedRule = directRules.Single(rule => rule.ContainsKey("override_address"));
+            Assert((string)mappedRule["domain"] == "portal.example.test" &&
+                (string)mappedRule["override_address"] == "10.0.0.24", "The mapped route did not contain the expected internal IP.");
+            mappedRule["port"] = sitePort;
+            mappedRule["override_address"] = "127.0.0.1";
             rules.Cast<Dictionary<string, object>>().Single(rule => rule.ContainsKey("ip_cidr") &&
                 rule.ContainsKey("outbound") && (string)rule["outbound"] == "sg-direct")["port"] = sitePort;
 
@@ -1005,6 +1031,14 @@ internal static class NetworkChecks
                 Assert(synthetic.StartsWith("198.19."), "System DNS did not assign a unique address to the excluded site.");
                 string zoneAddress = DnsFixtureAddress(dnsPort, "auth.gitverse.ru");
                 Assert(zoneAddress.StartsWith("198.19.") && zoneAddress != synthetic, "A .ru subdomain did not get its own direct address.");
+                string internalSite = DnsFixtureAddress(dnsPort, "portal.example.test");
+                Assert(internalSite.StartsWith("198.19.") && internalSite != synthetic && internalSite != zoneAddress,
+                    "The mapped site did not receive its own DNS address.");
+                foreach (int queryType in new[] { 64, 65 })
+                {
+                    byte[] answer = DnsFixtureAnswer(dnsPort, "portal.example.test", queryType);
+                    Assert((answer[3] & 15) == 0 && answer[7] == 0, "A mapped site followed public HTTPS/SVCB hints.");
+                }
                 Assert(DnsFixtureAddress(dnsPort, "other-example.test") == "127.0.0.1" &&
                     DnsFixtureAddress(dnsPort, "gitverse.ru.unrelated.test") == "127.0.0.1" &&
                     DnsFixtureAddress(dnsPort, HttpRelay.CheckHost) == "127.0.0.1", "An unrelated DNS answer or the IP checker was redirected.");
@@ -1045,7 +1079,7 @@ internal static class NetworkChecks
                     }
                     Assert(!proxyTrap.Pending(), "Explicit IPv6 reached the IPRoyal outbound in IPv4-only mode.");
                 }
-                foreach (string address in new[] { synthetic, zoneAddress, "127.0.0.1" })
+                foreach (string address in new[] { synthetic, zoneAddress, internalSite, "portal.example.test", "127.0.0.1" })
                 {
                     var echo = Task.Run(() => { using (var conn = Accept(website)) Write(conn.GetStream(), ReadExact(conn.GetStream(), 4)); });
                     using (var client = Local(mixedPort))

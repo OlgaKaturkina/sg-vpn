@@ -13,6 +13,7 @@ internal static class SiteExclusions
     internal const int MaxTextLength = 32768;
     internal const string DirectDomainSuffix = ".ru";
     internal static readonly int[] WebPorts = { 80, 443 };
+    private static readonly char[] UrlDelimiters = { '/', '?', '#' };
     private static readonly string DirectoryPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SG VPN Public");
     private static readonly string ListPath = Path.Combine(DirectoryPath, "SiteExclusions.txt");
@@ -43,18 +44,66 @@ internal static class SiteExclusions
         if (text.Length > MaxTextLength) throw new ProxyFailure("Список исключений слишком длинный.");
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var entries = new List<string>();
+        var overrides = new Dictionary<string, IPAddress>(StringComparer.OrdinalIgnoreCase);
         string[] lines = text.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         for (int i = 0; i < lines.Length; i++)
         {
             string entry = lines[i].Trim();
             if (entry.Length == 0 || entry.Equals(DirectDomainSuffix, StringComparison.OrdinalIgnoreCase) ||
                 entry.Equals("*" + DirectDomainSuffix, StringComparison.OrdinalIgnoreCase)) continue;
-            TunRoutes.Prefix prefix;
-            string target = TryAddressRange(entry, out prefix) ? prefix.ToString() : ParseDomain(entry, i);
+            string target;
+            int separator = entry.IndexOf('=');
+            int urlDelimiter = entry.IndexOfAny(UrlDelimiters);
+            if (separator >= 0 && (urlDelimiter < 0 || separator < urlDelimiter))
+            {
+                string name = entry.Substring(0, separator).Trim();
+                if (Uri.CheckHostName(name) != UriHostNameType.Dns) throw InvalidSite(i);
+                string domain = ParseDomain(name, i);
+                IPAddress address;
+                if (!TryInternalAddress(entry.Substring(separator + 1).Trim(), out address))
+                    throw new ProxyFailure("В строке " + (i + 1) + " укажите внутренний IPv4 или IPv6 без порта и маски.");
+                IPAddress previous;
+                if (overrides.TryGetValue(domain, out previous) && !address.Equals(previous))
+                    throw new ProxyFailure("В строке " + (i + 1) + " для этого домена уже указан другой внутренний IP.");
+                overrides[domain] = address;
+                target = domain + " = " + address;
+            }
+            else
+            {
+                TunRoutes.Prefix prefix;
+                target = TryAddressRange(entry, out prefix) ? prefix.ToString() : ParseDomain(entry, i);
+            }
             if (seen.Add(target)) entries.Add(target);
             if (entries.Count > MaxSites) throw new ProxyFailure("Можно добавить до " + MaxSites + " исключений.");
         }
         return entries.ToArray();
+    }
+
+    internal static Dictionary<string, IPAddress> InternalAddresses(IEnumerable<string> entries)
+    {
+        // Parse has already normalized and checked the saved overrides.
+        var addresses = new Dictionary<string, IPAddress>(StringComparer.OrdinalIgnoreCase);
+        foreach (string entry in entries)
+        {
+            int separator = entry.IndexOf('=');
+            if (separator >= 0)
+                addresses[entry.Substring(0, separator).TrimEnd()] = IPAddress.Parse(entry.Substring(separator + 1).Trim());
+        }
+        return addresses;
+    }
+
+    private static bool TryInternalAddress(string value, out IPAddress address)
+    {
+        if (value.IndexOf('%') >= 0 || !IPAddress.TryParse(value, out address))
+        {
+            address = null;
+            return false;
+        }
+        byte[] bytes = address.GetAddressBytes();
+        if (address.AddressFamily == AddressFamily.InterNetworkV6) return (bytes[0] & 0xfe) == 0xfc;
+        return value == address.ToString() &&
+            (bytes[0] == 10 || (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+            (bytes[0] == 192 && bytes[1] == 168));
     }
 
     private static string ParseDomain(string entry, int index)

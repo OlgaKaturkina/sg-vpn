@@ -272,7 +272,8 @@ internal sealed class SystemTunnel : IDisposable
         }
         if (directInterface != null)
         {
-            string[] domains = excludedSites.Where(entry => !SiteExclusions.IsAddressRange(entry)).ToArray();
+            var internalAddresses = SiteExclusions.InternalAddresses(excludedSites);
+            string[] domains = excludedSites.Where(entry => !SiteExclusions.IsAddressRange(entry) && !entry.Contains("=")).ToArray();
             string[] addresses = excludedSites.Where(SiteExclusions.IsAddressRange).ToArray();
             string[] suffixes = new[] { SiteExclusions.DirectDomainSuffix }.Concat(
                 domains.Select(domain => "." + domain)).ToArray();
@@ -280,12 +281,23 @@ internal sealed class SystemTunnel : IDisposable
             if (ipv4Only)
                 dnsRules.Add(new { domain = HttpRelay.CheckHost, query_type = ipv6AddressQueries, action = "predefined", rcode = "NOERROR" });
             dnsRules.Add(new { domain = HttpRelay.CheckHost, action = "route", server = "sg-dns" });
+            if (internalAddresses.Count != 0)
+            {
+                string[] names = internalAddresses.Keys.ToArray();
+                dnsRules.Add(new { domain = names, query_type = new[] { "A", "AAAA" },
+                    action = "route", server = "sg-site-address", rewrite_ttl = 5 });
+                dnsRules.Add(new { domain = names, query_type = new[] { "HTTPS", "SVCB" },
+                    action = "predefined", rcode = "NOERROR" });
+            }
             dnsRules.Add(new { domain = domains, domain_suffix = suffixes, query_type = new[] { "A", "AAAA" },
                 action = "route", server = "sg-site-address", rewrite_ttl = 5 });
             if (ipv4Only)
                 dnsRules.Add(new { domain = domains, domain_suffix = suffixes, query_type = new[] { "HTTPS", "SVCB" },
                     action = "route", server = "sg-dns" });
             routeRules.Add(new { inbound = siteInbounds, domain = HttpRelay.CheckHost, action = "route", outbound = "sg" });
+            foreach (var entry in internalAddresses)
+                routeRules.Add(new { inbound = siteInbounds, domain = entry.Key, port = SiteExclusions.WebPorts,
+                    action = "route", outbound = "sg-direct", override_address = entry.Value.ToString() });
             routeRules.Add(new { inbound = siteInbounds, domain = domains, domain_suffix = suffixes, port = SiteExclusions.WebPorts,
                 action = "route", outbound = "sg-direct" });
             if (addresses.Length != 0)

@@ -18,7 +18,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.3.0")]
+[assembly: AssemblyFileVersion("2.0.4.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -1243,7 +1243,10 @@ internal sealed class SiteExclusionsDialog : Form
 
         var title = new Label { Text = "Домены и IP-адреса, по одному на строку", Font = SgFonts.Display(13f), BackColor = SgColors.Canvas };
         Add(title, 24, 18, 512, 28);
-        Add(new Label { Text = "Сайты .ru уже идут напрямую.", ForeColor = SgColors.Muted, BackColor = SgColors.Canvas }, 24, 50, 512, 22);
+        Add(new Label { Text = "Сайты .ru идут напрямую. Для внутреннего IP используйте знак =.",
+            ForeColor = SgColors.Muted, BackColor = SgColors.Canvas }, 24, 50, 512, 22);
+        Add(new Label { Text = "portal.example = 10.0.0.24", Font = SgFonts.Mono(9.5f),
+            ForeColor = SgColors.Muted, BackColor = SgColors.Canvas }, 24, 73, 512, 22);
 
         editor = new TextBox
         {
@@ -1253,7 +1256,7 @@ internal sealed class SiteExclusionsDialog : Form
         };
         editor.Enter += delegate { Invalidate(); };
         editor.Leave += delegate { Invalidate(); };
-        Add(editor, 34, 94, 492, 192);
+        Add(editor, 34, 110, 492, 176);
 
         Add(new Label { Text = "Порты 80 и 443. Изменения применятся при следующем подключении.",
             ForeColor = SgColors.Muted, BackColor = SgColors.Canvas }, 24, 302, 512, 22);
@@ -1324,7 +1327,7 @@ internal sealed class SiteExclusionsDialog : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
-        SgPaint.DrawInputFrame(e.Graphics, new Rectangle(24, 84, 512, 212), editor.Focused, editor.Enabled);
+        SgPaint.DrawInputFrame(e.Graphics, new Rectangle(24, 100, 512, 196), editor.Focused, editor.Enabled);
         SgPaint.DrawFooterBar(e.Graphics, ClientRectangle, 68);
     }
 

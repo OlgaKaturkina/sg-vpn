@@ -28,6 +28,7 @@ internal sealed class HttpRelay : IDisposable
     private readonly IPEndPoint upstream;
     private readonly NetworkCredential credentials;
     private readonly string[] excludedSites;
+    private readonly Dictionary<string, IPAddress> internalAddresses;
     private readonly Func<TcpClient, Uri, Task> connectDirect;
     private readonly object gate = new object();
     private readonly HashSet<TcpClient> clients = new HashSet<TcpClient>();
@@ -46,6 +47,7 @@ internal sealed class HttpRelay : IDisposable
         this.credentials = credentials;
         this.upstream = upstream;
         this.excludedSites = excludedSites ?? new string[0];
+        internalAddresses = SiteExclusions.InternalAddresses(this.excludedSites);
         this.connectDirect = connectDirect ?? ((client, uri) => client.ConnectAsync(uri.IdnHost, uri.Port));
         try { listener = OpenListener(preferredPort); }
         catch (SocketException error)
@@ -117,7 +119,10 @@ internal sealed class HttpRelay : IDisposable
                 return;
             }
 
-            bool direct = SiteExclusions.IsDirect(excludedSites, destination);
+            IPAddress internalAddress = null;
+            if (destination.HostNameType == UriHostNameType.Dns && SiteExclusions.WebPorts.Contains(destination.Port))
+                internalAddresses.TryGetValue(destination.IdnHost.TrimEnd('.'), out internalAddress);
+            bool direct = internalAddress != null || SiteExclusions.IsDirect(excludedSites, destination);
             remote = new TcpClient(direct && Socket.OSSupportsIPv6 ? AddressFamily.InterNetworkV6 : upstream.AddressFamily);
             Socket remoteSocket = remote.Client;
             if (direct && remoteSocket.AddressFamily == AddressFamily.InterNetworkV6) remoteSocket.DualMode = true;
@@ -132,7 +137,8 @@ internal sealed class HttpRelay : IDisposable
                 using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(9)))
                 using (limit.Token.Register(remote.Close))
                 {
-                    if (direct) await connectDirect(remote, destination).ConfigureAwait(false);
+                    if (internalAddress != null) await remote.ConnectAsync(internalAddress, destination.Port).ConfigureAwait(false);
+                    else if (direct) await connectDirect(remote, destination).ConfigureAwait(false);
                     else await remote.ConnectAsync(upstream.Address, upstream.Port).ConfigureAwait(false);
                     remoteSocket.NoDelay = true;
                     upstreamStream = new NetworkStream(remoteSocket, false);
