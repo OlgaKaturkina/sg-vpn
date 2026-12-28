@@ -719,6 +719,11 @@ internal static class Symbols
         {
             switch (kind)
             {
+                case "code":
+                    g.DrawLines(p, new[] { new PointF(7, 6), new PointF(2, 12), new PointF(7, 18) });
+                    g.DrawLines(p, new[] { new PointF(17, 6), new PointF(22, 12), new PointF(17, 18) });
+                    g.DrawLine(p, 14, 3, 10, 21);
+                    break;
                 case "plus":
                     g.DrawLine(p, 12, 4, 12, 20);
                     g.DrawLine(p, 4, 12, 20, 12);

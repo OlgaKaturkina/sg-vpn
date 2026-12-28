@@ -18,7 +18,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.6.0")]
+[assembly: AssemblyFileVersion("2.0.7.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -40,7 +40,9 @@ internal sealed class SgWindow : Form
     private readonly Label state, detail, exit, endpoint, notice;
     private readonly DoubleBufferedPanel clientPanel;
     private readonly Label codexStatus, antigravityStatus;
-    private bool checkingClients;
+    private readonly PictureBox codexIcon, antigravityIcon;
+    private readonly SoftButton closeAssistants;
+    private bool checkingClients, closingAssistants;
     private readonly SoftButton toggle, releaseLock, openBrowser, check, editCredentials, importTransport;
     private readonly SoftButton closeApp;
     private readonly SoftButton checkAntigravity, updateButton;
@@ -252,10 +254,18 @@ internal sealed class SgWindow : Form
         checkAntigravity.ShowChevron = true;
         checkAntigravity.Click += ShowAntigravityDiagnostics;
 
-        clientPanel = new DoubleBufferedPanel { BackColor = SgColors.White };
-        Add(this, clientPanel, 296, 338, 480, 54);
-        codexStatus = AddClientStatus("Codex", 18, 76);
-        antigravityStatus = AddClientStatus("Antigravity", 246, 98);
+        clientPanel = new DoubleBufferedPanel { BackColor = Paper };
+        clientPanel.Paint += (sender, args) => SgPaint.DrawCard(args.Graphics, clientPanel.ClientRectangle, 8);
+        Add(this, clientPanel, 296, 338, 480, 60);
+        codexIcon = AddClientIcon(14, "code");
+        antigravityIcon = AddClientIcon(137, "activity");
+        codexStatus = AddClientStatus("Codex", 46);
+        antigravityStatus = AddClientStatus("Antigravity", 169);
+        closeAssistants = Button(clientPanel, "Закрыть помощников", "close", 268, 12, 200, 36, false);
+        closeAssistants.BackdropColor = SgColors.White;
+        closeAssistants.AccessibleDescription = "Закрывает Codex и Antigravity вместе с фоновыми процессами.";
+        closeAssistants.Enabled = false;
+        closeAssistants.Click += CloseAssistants;
 
         LoadTransportProfiles();
         mode.SelectedIndexChanged += delegate { PresentMode(); };
@@ -263,7 +273,7 @@ internal sealed class SgWindow : Form
         monitor = new System.Windows.Forms.Timer { Interval = 2000 };
         monitor.Tick += async delegate
         {
-            if (Visible && !checkingClients) RefreshClientStatus();
+            if (Visible && !checkingClients && !closingAssistants) RefreshClientStatus();
             var current = tunnel;
             if (current == null || checkingCarrier) return;
             if (!current.Running)
@@ -305,7 +315,7 @@ internal sealed class SgWindow : Form
             finally { checkingCarrier = false; }
         };
         monitor.Start();
-        VisibleChanged += delegate { if (Visible && !checkingClients) RefreshClientStatus(); };
+        VisibleChanged += delegate { if (Visible && !checkingClients && !closingAssistants) RefreshClientStatus(); };
         Shown += async delegate
         {
             try
@@ -341,6 +351,8 @@ internal sealed class SgWindow : Form
             trayIcon.Dispose();
             trayMenu.Dispose();
             monitor.Dispose();
+            codexIcon.Image.Dispose();
+            antigravityIcon.Image.Dispose();
         };
     }
 
@@ -534,14 +546,46 @@ internal sealed class SgWindow : Form
             MessageBox.Show(this, message, "Обновление SG VPN", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
-    private Label AddClientStatus(string name, int left, int nameWidth)
+    private PictureBox AddClientIcon(int left, string fallback)
     {
-        var title = Label(clientPanel, name, left, 15, nameWidth, 24);
+        var icon = new PictureBox { Image = Symbols.Draw(fallback, Muted, 24),
+            BackColor = SgColors.White, SizeMode = PictureBoxSizeMode.Zoom };
+        Add(clientPanel, icon, left, 18, 24, 24);
+        return icon;
+    }
+
+    private Label AddClientStatus(string name, int left)
+    {
+        var title = Label(clientPanel, name, left, 9, 90, 21);
         title.Font = SgFonts.Semibold(9.5f);
-        var status = Label(clientPanel, "Проверка…", left + nameWidth, 15, 118, 24);
+        title.BackColor = SgColors.White;
+        var status = Label(clientPanel, "Проверка…", left, 30, 90, 20);
+        status.Font = SgFonts.Text(9f);
+        status.BackColor = SgColors.White;
         status.ForeColor = Muted;
         status.AccessibleName = "Статус " + name;
         return status;
+    }
+
+    private static void UpdateClientIcon(PictureBox box, string path)
+    {
+        if (path == null || String.Equals(box.Tag as string, path, StringComparison.OrdinalIgnoreCase)) return;
+        box.Tag = path;
+        try
+        {
+            using (var icon = Icon.ExtractAssociatedIcon(path))
+            {
+                if (icon == null) return;
+                var previous = box.Image;
+                box.Image = icon.ToBitmap();
+                previous.Dispose();
+            }
+        }
+        catch (Exception error)
+        {
+            if (!(error is IOException || error is ArgumentException || error is Win32Exception ||
+                error is UnauthorizedAccessException || error is System.Runtime.InteropServices.ExternalException)) throw;
+        }
     }
 
     private async void RefreshClientStatus()
@@ -550,11 +594,48 @@ internal sealed class SgWindow : Form
         try
         {
             var states = await Task.Run(() => DesktopClientStatus.Read());
-            if (IsDisposed) return;
-            ShowClientStatus(codexStatus, states.Codex);
-            ShowClientStatus(antigravityStatus, states.Antigravity);
+            if (!IsDisposed && !closingAssistants) ShowClientStatuses(states);
         }
         finally { checkingClients = false; }
+    }
+
+    private void ShowClientStatuses(DesktopClientStatus states)
+    {
+        ShowClientStatus(codexStatus, states.Codex);
+        ShowClientStatus(antigravityStatus, states.Antigravity);
+        UpdateClientIcon(codexIcon, states.CodexPath);
+        UpdateClientIcon(antigravityIcon, states.AntigravityPath);
+        closeAssistants.Enabled = !closingAssistants &&
+            (states.Codex >= ClientState.Running || states.Antigravity >= ClientState.Running);
+    }
+
+    private async void CloseAssistants(object sender, EventArgs args)
+    {
+        if (closingAssistants || MessageBox.Show(this,
+            "Закрыть Codex и Antigravity вместе с фоновыми процессами?\n\n" +
+            "Активные задачи прервутся. Если приложения не завершатся сами, SG VPN закроет их принудительно. " +
+            "Сохраните изменения перед закрытием.", "Закрыть помощников",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
+        closingAssistants = true;
+        closeAssistants.Enabled = false;
+        closeAssistants.Text = "Закрываем…";
+        try
+        {
+            bool closed = await Task.Run(() => AssistantProcesses.Close());
+            if (!IsDisposed && !closed)
+                MessageBox.Show(this, "Часть процессов осталась запущенной. Проверьте статусы помощников.",
+                    "Закрыть помощников", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            closingAssistants = false;
+            if (!IsDisposed)
+            {
+                closeAssistants.Text = "Закрыть помощников";
+                if (!checkingClients) RefreshClientStatus();
+            }
+        }
     }
 
     private static void ShowClientStatus(Label label, ClientState state)
@@ -576,7 +657,6 @@ internal sealed class SgWindow : Form
         var g = e.Graphics;
         SgPaint.DrawCard(g, new Rectangle(296, 78, 480, 174), 8);
         if (browserPanel.Visible) SgPaint.DrawCard(g, new Rectangle(296, 266, 480, 124), 8);
-        SgPaint.DrawCard(g, Rectangle.Inflate(clientPanel.Bounds, 0, 2), 8);
     }
 
     private void PaintSidebar(object sender, PaintEventArgs e)
@@ -1252,8 +1332,8 @@ internal sealed class SgWindow : Form
         importTransport.Enabled = !active && !busy && tunnel == null;
         editCredentials.Width = EmbeddedMode ? 248 : 444;
         browserPanel.Visible = !SystemMode;
-        checkAntigravity.Top = SystemMode ? browserPanel.Top : browserPanel.Bottom + 22;
-        clientPanel.Top = checkAntigravity.Bottom + 16;
+        checkAntigravity.Top = SystemMode ? browserPanel.Top : browserPanel.Bottom + 14;
+        clientPanel.Top = checkAntigravity.Bottom + 14;
         settings.SetTransportVisible(transportPanel, EmbeddedMode);
         vpnExitChoice.Enabled = EmbeddedMode && !active && !busy && tunnel == null && profileError == null;
         countryChoice.Enabled = !active && !busy && tunnel == null && countryChoice.Items.Count != 0;
@@ -1277,10 +1357,15 @@ internal sealed class DesktopClientStatus
 {
     internal ClientState Codex { get; private set; }
     internal ClientState Antigravity { get; private set; }
+    internal string CodexPath { get; private set; }
+    internal string AntigravityPath { get; private set; }
 
     internal static DesktopClientStatus Read()
     {
         var status = new DesktopClientStatus();
+        string installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            @"Programs\antigravity\Antigravity.exe");
+        if (File.Exists(installed)) status.AntigravityPath = installed;
         Process[] processes;
         int session;
         try
@@ -1299,11 +1384,13 @@ internal sealed class DesktopClientStatus
                 {
                     if (process.SessionId != session) continue;
                     name = process.ProcessName.ToLowerInvariant();
-                    if (name != "codex" && name != "chatgpt" && name != "antigravity" &&
-                        name != "agy" && name != "language_server" && !name.StartsWith("codex-", StringComparison.Ordinal))
-                        continue;
-                    if (name == "chatgpt" || name == "language_server")
-                        identity = ReadIdentity(name, process.MainModule);
+                    if (!AssistantProcesses.IsCandidate(name)) continue;
+                    var module = process.MainModule;
+                    identity = ReadIdentity(name, module);
+                    if (name == "chatgpt" && String.Equals(identity, "Codex", StringComparison.OrdinalIgnoreCase))
+                        status.CodexPath = ReadIdentity("path", module);
+                    if (name == "antigravity") status.AntigravityPath = identity;
+                    if (name == "node_repl" && !AssistantProcesses.IsCodexResource(identity)) continue;
                     status.Observe(name, identity, process.MainWindowHandle != IntPtr.Zero);
                 }
                 catch (InvalidOperationException) { }
@@ -1329,6 +1416,7 @@ internal sealed class DesktopClientStatus
             // .NET Framework can expose a ProcessModule without its native module information.
             return null;
         }
+        catch (IOException) { return null; }
     }
 
     internal void Observe(string name, string identity, bool? hasWindow)
@@ -1339,7 +1427,7 @@ internal sealed class DesktopClientStatus
             if (name == "language_server" && Antigravity == ClientState.Stopped) Antigravity = ClientState.Unknown;
         }
         var state = !hasWindow.HasValue ? ClientState.Running : hasWindow.Value ? ClientState.Open : ClientState.Background;
-        if (name == "codex" || name.StartsWith("codex-", StringComparison.Ordinal) ||
+        if (name == "codex" || name == "node_repl" || name.StartsWith("codex-", StringComparison.Ordinal) ||
             (name == "chatgpt" && String.Equals(identity, "Codex", StringComparison.OrdinalIgnoreCase)))
             Codex = Codex > state ? Codex : state;
         if (name == "antigravity" || name == "agy" || (name == "language_server" &&

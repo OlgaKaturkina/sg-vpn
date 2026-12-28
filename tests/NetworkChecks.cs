@@ -23,6 +23,13 @@ internal static class NetworkChecks
         {
             Credentials.Profile = ProxyProfile.Parse("203.0.113.10", "3128", "1080");
             if (args.Length == 1 && args[0] == "--hold") { Thread.Sleep(60000); return 0; }
+            if (args.Length == 1 && args[0] == "--assistant-window")
+            {
+                using (var form = new AssistantTestWindow { StartPosition = FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-30000, -30000) })
+                    Application.Run(form);
+                return 0;
+            }
             if (args.Length == 2 && args[0] == "--crash-host") { RunCrashHost(args[1]); return 0; }
             if (args.Length == 1 && args[0] == "--provider-rejection") { CheckProviderRejection(); return 0; }
             if (args.Length == 1 && args[0] == "--saved-account") { CheckSavedAccount(); return 0; }
@@ -85,7 +92,7 @@ internal static class NetworkChecks
                     entries.Count(SiteExclusions.IsAddressRange) + " IP addresses or ranges");
                 return 0;
             }
-            if (args.Length == 1 && args[0] == "--ui") { CheckUi(); CheckTrayLifecycle(); return 0; }
+            if (args.Length == 1 && args[0] == "--ui") { CheckUi(); CheckTrayLifecycle(); CheckAssistantShutdown(); return 0; }
             CheckIpv6ExitConfiguration();
             CheckSessionTimeZone();
             CheckAmneziaStartup();
@@ -101,6 +108,7 @@ internal static class NetworkChecks
             CheckCrash();
             CheckUi();
             CheckTrayLifecycle();
+            CheckAssistantShutdown();
             return 0;
         }
         catch (Exception error)
@@ -1418,6 +1426,51 @@ internal static class NetworkChecks
         }
     }
 
+    private sealed class AssistantTestWindow : Form
+    {
+        protected override bool ShowWithoutActivation { get { return true; } }
+    }
+
+    private static void CheckAssistantShutdown()
+    {
+        string resources = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            @"WindowsApps\OpenAI.Codex_test\app\resources");
+        Assert(AssistantProcesses.Matches("chatgpt", @"C:\apps\ChatGPT.exe", "Codex") &&
+            AssistantProcesses.Matches("codex", Path.Combine(resources, "codex.exe"), null) &&
+            AssistantProcesses.Matches("node_repl", Path.Combine(resources, @"cua_node\bin\node_repl.exe"), null) &&
+            AssistantProcesses.Matches("antigravity", @"C:\apps\Antigravity.exe", "Antigravity") &&
+            AssistantProcesses.Matches("agy", @"C:\apps\agy\bin\agy.exe", null) &&
+            AssistantProcesses.Matches("language_server", @"C:\apps\antigravity\resources\bin\language_server.exe", null),
+            "A supported assistant process was missed.");
+        Assert(!AssistantProcesses.Matches("chatgpt", @"C:\apps\ChatGPT.exe", "ChatGPT") &&
+            !AssistantProcesses.Matches("node_repl", @"C:\apps\node_repl.exe", null) &&
+            !AssistantProcesses.Matches("language_server", @"C:\apps\language_server.exe", null) &&
+            !AssistantProcesses.Matches("codex-windows-sandbox-service", Path.Combine(resources, "service.exe"), null) &&
+            !AssistantProcesses.Matches("codex", @"C:\other\codex.exe", null),
+            "A foreign or system process was selected.");
+        var fixtures = new List<Process>();
+        try
+        {
+            foreach (string argument in new[] { "--assistant-window", "--hold", "--hold" })
+                fixtures.Add(Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location, argument)
+                    { UseShellExecute = false, CreateNoWindow = true }));
+            Assert(WaitFor(() => { fixtures[0].Refresh(); return fixtures[0].MainWindowHandle != IntPtr.Zero; }, 6000),
+                "The test window did not open.");
+            Assert(AssistantProcesses.CloseTargets(fixtures.Take(2).ToArray()), "The assistants did not exit.");
+            Assert(fixtures[0].HasExited && fixtures[0].ExitCode == 0 && fixtures[1].HasExited &&
+                !fixtures[2].HasExited, "Window close, background termination or process isolation failed.");
+        }
+        finally
+        {
+            foreach (var process in fixtures)
+            {
+                if (!process.HasExited) process.Kill();
+                process.Dispose();
+            }
+        }
+        Console.WriteLine("PASS assistant window closed normally, background process stopped, unrelated process left running");
+    }
+
     private static void CheckUi()
     {
         const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -1490,6 +1543,13 @@ internal static class NetworkChecks
             Assert(mode.Items.Contains("Все приложения · прокси AmneziaVPN"), "The legacy system mode was removed.");
             CheckConnectionSettings(window, mode);
             var clientPanel = (Panel)typeof(SgWindow).GetField("clientPanel", instance).GetValue(window);
+            var closeHelpers = clientPanel.Controls.OfType<SoftButton>().Single(button => button.Text == "Закрыть помощников");
+            Assert(clientPanel.Controls.OfType<PictureBox>().Count(icon => icon.Image != null) == 2 &&
+                TextRenderer.MeasureText(closeHelpers.Text, closeHelpers.Font).Width + 32 <= closeHelpers.Width,
+                "Missing assistant icons or clipped close action.");
+            foreach (Control child in clientPanel.Controls)
+                Assert(clientPanel.Controls.Cast<Control>().All(other => other == child || !child.Bounds.IntersectsWith(other.Bounds)),
+                    "Assistant controls overlap.");
             var diagnosticsButton = window.Controls.OfType<SoftButton>().Single(button => button.Text == "Проверить DNS и Antigravity");
             foreach (int selected in new[] { 0, 1, 2 })
             {
