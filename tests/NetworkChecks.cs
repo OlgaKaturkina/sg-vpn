@@ -1422,6 +1422,18 @@ internal static class NetworkChecks
     {
         const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
         var clients = new DesktopClientStatus();
+        var incomplete = (ProcessModule)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(ProcessModule));
+        foreach (string name in new[] { "chatgpt", "language_server" })
+        {
+            Assert(DesktopClientStatus.ReadIdentity(name, incomplete) == null &&
+                DesktopClientStatus.ReadIdentity(name, null) == null, "Missing module information must be handled safely.");
+        }
+        var unavailable = new DesktopClientStatus();
+        unavailable.Observe("chatgpt", DesktopClientStatus.ReadIdentity("chatgpt", incomplete), true);
+        Assert(unavailable.Codex == ClientState.Unknown, "An unreadable module must not be reported as a confirmed client.");
+        unavailable.Observe("codex", null, false);
+        unavailable.Observe("chatgpt", null, true);
+        Assert(unavailable.Codex == ClientState.Background, "An unreadable module masked a known background process.");
         clients.Observe("chatgpt", "ChatGPT", true);
         clients.Observe("language_server", @"C:\other\language_server.exe", false);
         Assert(clients.Codex == ClientState.Stopped && clients.Antigravity == ClientState.Stopped,

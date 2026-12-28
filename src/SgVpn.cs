@@ -18,7 +18,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.5.0")]
+[assembly: AssemblyFileVersion("2.0.6.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -1302,8 +1302,8 @@ internal sealed class DesktopClientStatus
                     if (name != "codex" && name != "chatgpt" && name != "antigravity" &&
                         name != "agy" && name != "language_server" && !name.StartsWith("codex-", StringComparison.Ordinal))
                         continue;
-                    if (name == "chatgpt") identity = process.MainModule.FileVersionInfo.ProductName;
-                    if (name == "language_server") identity = process.MainModule.FileName;
+                    if (name == "chatgpt" || name == "language_server")
+                        identity = ReadIdentity(name, process.MainModule);
                     status.Observe(name, identity, process.MainWindowHandle != IntPtr.Zero);
                 }
                 catch (InvalidOperationException) { }
@@ -1317,8 +1317,27 @@ internal sealed class DesktopClientStatus
         return status;
     }
 
+    internal static string ReadIdentity(string name, ProcessModule module)
+    {
+        if (module == null) return null;
+        try
+        {
+            return name == "chatgpt" ? module.FileVersionInfo.ProductName : module.FileName;
+        }
+        catch (NullReferenceException)
+        {
+            // .NET Framework can expose a ProcessModule without its native module information.
+            return null;
+        }
+    }
+
     internal void Observe(string name, string identity, bool? hasWindow)
     {
+        if (identity == null)
+        {
+            if (name == "chatgpt" && Codex == ClientState.Stopped) Codex = ClientState.Unknown;
+            if (name == "language_server" && Antigravity == ClientState.Stopped) Antigravity = ClientState.Unknown;
+        }
         var state = !hasWindow.HasValue ? ClientState.Running : hasWindow.Value ? ClientState.Open : ClientState.Background;
         if (name == "codex" || name.StartsWith("codex-", StringComparison.Ordinal) ||
             (name == "chatgpt" && String.Equals(identity, "Codex", StringComparison.OrdinalIgnoreCase)))
