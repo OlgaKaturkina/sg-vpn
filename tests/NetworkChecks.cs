@@ -1421,6 +1421,21 @@ internal static class NetworkChecks
     private static void CheckUi()
     {
         const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var clients = new DesktopClientStatus();
+        clients.Observe("chatgpt", "ChatGPT", true);
+        clients.Observe("language_server", @"C:\other\language_server.exe", false);
+        Assert(clients.Codex == ClientState.Stopped && clients.Antigravity == ClientState.Stopped,
+            "An unrelated process was mistaken for a client.");
+        clients.Observe("codex", null, false);
+        clients.Observe("language_server", @"C:\apps\antigravity\resources\bin\language_server.exe", false);
+        Assert(clients.Codex == ClientState.Background && clients.Antigravity == ClientState.Background,
+            "Background clients were not detected.");
+        clients.Observe("chatgpt", "Codex", true);
+        clients.Observe("antigravity", null, true);
+        clients.Observe("codex", null, false);
+        clients.Observe("agy", null, false);
+        Assert(clients.Codex == ClientState.Open && clients.Antigravity == ClientState.Open,
+            "Background processes masked an open client.");
         var modeField = typeof(SgWindow).GetField("mode", instance);
         using (var http = new SgWindow(connectHttp: true))
             Assert(((ComboBox)modeField.GetValue(http)).SelectedIndex == 0,
@@ -1462,6 +1477,20 @@ internal static class NetworkChecks
             Assert(mode.SelectedItem as string == "Все приложения · встроенный туннель", "A normal launch did not select the built-in mode.");
             Assert(mode.Items.Contains("Все приложения · прокси AmneziaVPN"), "The legacy system mode was removed.");
             CheckConnectionSettings(window, mode);
+            var clientPanel = (Panel)typeof(SgWindow).GetField("clientPanel", instance).GetValue(window);
+            var diagnosticsButton = window.Controls.OfType<SoftButton>().Single(button => button.Text == "Проверить DNS и Antigravity");
+            foreach (int selected in new[] { 0, 1, 2 })
+            {
+                mode.SelectedIndex = selected;
+                Assert(clientPanel.Top > diagnosticsButton.Bottom && window.ClientRectangle.Contains(clientPanel.Bounds),
+                    "Client statuses overlap diagnostics or leave the main form.");
+            }
+            foreach (var label in clientPanel.Controls.OfType<Label>())
+                foreach (string text in label.AccessibleName == null ? new[] { label.Text } :
+                    new[] { label.Text, "Не запущен", "Не определён", "Открыт", "В фоне" })
+                    Assert(TextRenderer.MeasureText(text, label.Font).Width <= label.Width,
+                        "A client status is clipped.");
+            mode.SelectedIndex = 1;
             using (var profile = new TransportProfileDialog("Германия")) CheckBounds(profile);
             var recovery = window.Controls.OfType<Panel>().SelectMany(panel => panel.Controls.OfType<Button>())
                 .Single(button => button.Text == "Снять блокировку");
