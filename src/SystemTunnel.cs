@@ -86,6 +86,10 @@ internal sealed class SystemTunnel : IDisposable
         if (!VerifyEngine(EnginePath)) throw new ProxyFailure("Компонент SGVpnTun.exe отсутствует или не прошёл проверку.");
         TunRoutes.CheckLayout();
         TunSessionGuard.CheckLayout();
+        log.Step("Чтение исключений приложений");
+        string[] savedApps = AppExclusions.Read(AppExclusions.ListPath);
+        string[] apps = savedApps.Where(File.Exists).ToArray();
+        log.Record("Прямой доступ для приложений: " + apps.Length + ". Файлов не найдено: " + (savedApps.Length - apps.Length) + ".");
         log.Step("Проверка исходного маршрута Windows");
         EnsureNoCompetingDefault(profile == null);
         var session = new SystemTunnel { Embedded = profile != null, HasIpv6Exit = ipv6Profile != null };
@@ -135,7 +139,7 @@ internal sealed class SystemTunnel : IDisposable
             string adapterName = "SG VPN TUN " + Guid.NewGuid().ToString("N").Substring(0, 8);
             session.engine = Launch(session.job, EnginePath, "run",
                 Config(credentials, session.AmneziaPort, mixedPort, adapterName, excludedSites,
-                    directNetwork.Name, SiteExclusions.CachePath, carrierLogin, ipv4Only: !session.HasIpv6Exit), token);
+                    directNetwork.Name, SiteExclusions.CachePath, carrierLogin, ipv4Only: !session.HasIpv6Exit, apps: apps), token);
             session.WaitFor(mixedPort, adapterName, token);
             log.Step("Проверка TCP и внешнего IP через Amnezia и IPRoyal");
             log.Record("Маршрут проверки: SGVpnTun 127.0.0.1:" + mixedPort + ", Amnezia 127.0.0.1:" +
@@ -168,7 +172,7 @@ internal sealed class SystemTunnel : IDisposable
             log.Step("Включение Kill Switch");
             session.guard = new TunSessionGuard(i4, i6, session.Embedded ? EmbeddedAmnezia.EnginePath : AmneziaServicePath,
                 EnginePath, session.AmneziaPort, peers, direct4, direct6, session.Embedded ? profile.Port : 0,
-                session.Embedded && profile.UsesUdp, ipv6Exit);
+                session.Embedded && profile.UsesUdp, ipv6Exit, apps.Length > 0);
             log.Step("Установка маршрутов Windows");
             session.routes.Install(i4, i6, ipv6Exit == null ? peers : peers.Concat(new[] { ipv6Exit.Address }).Distinct());
             log.Step("Проверка системного выхода TCP через Сингапур");
@@ -237,7 +241,7 @@ internal sealed class SystemTunnel : IDisposable
 
     internal static string Config(NetworkCredential credential, int amneziaPort, int checkPort, string adapter,
         string[] excludedSites = null, string directInterface = null, string siteCache = null,
-        NetworkCredential carrierLogin = null, bool ipv4Only = false)
+        NetworkCredential carrierLogin = null, bool ipv4Only = false, string[] apps = null)
     {
         var inbounds = new List<object>();
         if (checkPort != 0)
@@ -298,6 +302,14 @@ internal sealed class SystemTunnel : IDisposable
             foreach (var entry in internalAddresses)
                 routeRules.Add(new { inbound = siteInbounds, domain = entry.Key, port = SiteExclusions.WebPorts,
                     action = "route", outbound = "sg-direct", override_address = entry.Value.ToString() });
+            // Only traffic captured by TUN. Keep DNS/DoT and the local probe on their normal routes.
+            if (apps != null && apps.Length > 0)
+            {
+                // sing-box compares process_path case-sensitively even on Windows.
+                var exactPaths = apps.Select(path => "(?i)^" + System.Text.RegularExpressions.Regex.Escape(path) + "$").ToArray();
+                routeRules.Add(new { inbound = "sg-system", process_path_regex = exactPaths, network = new[] { "tcp", "udp" },
+                    port_range = new[] { "1:52", "54:852", "854:65535" }, action = "route", outbound = "sg-direct" });
+            }
             routeRules.Add(new { inbound = siteInbounds, domain = domains, domain_suffix = suffixes, port = SiteExclusions.WebPorts,
                 action = "route", outbound = "sg-direct" });
             if (addresses.Length != 0)

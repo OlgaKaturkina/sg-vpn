@@ -18,7 +18,7 @@ internal sealed class TunSessionGuard : IDisposable
 
     internal TunSessionGuard(int index4, int index6, string carrierEngine, string tunnelEngine, int proxyPort,
         IEnumerable<IPAddress> carrierPeers, int direct4, int direct6, int embeddedPort = 0, bool carrierUsesUdp = true,
-        TunnelEndpoint ipv6Exit = null)
+        TunnelEndpoint ipv6Exit = null, bool directApps = false)
     {
         CheckLayout();
         var session = new Session { Flags = 1, Timeout = 4500, Display = new Display { Name = "SG VPN Kill Switch session" } };
@@ -36,6 +36,11 @@ internal sealed class TunSessionGuard : IDisposable
                 Add(sublayer.Key, Connect6, "TUN IPv6", Permit, 15, Number(InterfaceIndex, 3, index6));
                 AllowDirectSites(sublayer.Key, Connect4, direct4, tunnel);
                 AllowDirectSites(sublayer.Key, Connect6, direct6, tunnel);
+                if (directApps)
+                {
+                    AllowDirectApps(sublayer.Key, Connect4, direct4, tunnel);
+                    AllowDirectApps(sublayer.Key, Connect6, direct6, tunnel);
+                }
                 var loopback = buffers.Network("127.0.0.1/32");
                 var localPort = Number(RemotePort, 2, proxyPort);
                 Add(sublayer.Key, Connect4, "SG VPN to local carrier", Permit, 15, loopback, localPort, tunnel);
@@ -76,6 +81,16 @@ internal sealed class TunSessionGuard : IDisposable
         Add(scope, v6 ? Connect6 : Connect4, "Встроенный туннель SG VPN", Permit, 14,
             carrier, address, Number(Protocol, 1, udp ? 17 : 6), Number(RemotePort, 2, port),
             Number(InterfaceIndex, 3, v6 ? direct6 : direct4));
+    }
+
+    private void AllowDirectApps(Guid scope, Guid layer, int index, Condition tunnel)
+    {
+        // The TUN engine matches the original executable. Never grant a physical-interface
+        // exemption to that executable itself. DNS blocks (weight 12) still take precedence.
+        if (index == 0) return;
+        foreach (int protocol in new[] { 6, 17 })
+            Add(scope, layer, "Direct application relay", Permit, 10, tunnel,
+                Number(InterfaceIndex, 3, index), Number(Protocol, 1, protocol));
     }
 
     private void AllowDirectSites(Guid scope, Guid layer, int index, Condition tunnel)

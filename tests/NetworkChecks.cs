@@ -34,6 +34,7 @@ internal static class NetworkChecks
             if (args.Length == 1 && args[0] == "--provider-rejection") { CheckProviderRejection(); return 0; }
             if (args.Length == 1 && args[0] == "--saved-account") { CheckSavedAccount(); return 0; }
             if (args.Length == 1 && args[0] == "--system-profile") { CheckSystemProfile(); return 0; }
+            if (args.Length == 1 && args[0] == "--apps") { CheckAppExclusions(); return 0; }
             if (args.Length == 1 && args[0] == "--embedded-amnezia") { CheckEmbeddedAmnezia(); return 0; }
             if (args.Length == 1 && args[0] == "--embedded-vless") { CheckEmbeddedAmnezia(true); return 0; }
             if (args.Length == 1 && args[0] == "--ipv4-only") { CheckIpv4Only(); return 0; }
@@ -821,6 +822,81 @@ internal static class NetworkChecks
         Console.WriteLine("PASS Amnezia autostart selection, cancellation and loopback owner validation");
     }
 
+    private static void CheckAppExclusions()
+    {
+        string own = Application.ExecutablePath;
+        string other = Path.Combine(@"C:\Other", Path.GetFileName(own));
+        Assert(AppExclusions.Normalize(new[] { other, other.ToUpperInvariant() }).Length == 1, "Duplicate path.");
+        foreach (string invalid in new[] { "game.exe", @"D:\*.exe", @"D:\..\game.exe", @"\\host\game.exe",
+            @"D:\file.bat", @"D:\game.exe:other.exe", own })
+        {
+            bool failed = false;
+            try { AppExclusions.Normalize(new[] { invalid }); }
+            catch (ProxyFailure) { failed = true; }
+            Assert(failed, "Invalid application path allowed.");
+        }
+        Assert(SystemTunnel.VerifyEngine(SystemTunnel.EnginePath), "Engine checksum mismatch.");
+        var serializer = new JavaScriptSerializer();
+        string loopback = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback).Name;
+        var creds = new NetworkCredential("fixture", Guid.NewGuid().ToString("N"));
+        using (var job = new BrowserSession())
+        using (var timeout = new CancellationTokenSource(30000))
+        {
+            var token = timeout.Token;
+            string tun = SystemTunnel.Config(creds, 10808, 18792, "SG VPN fixture", new string[0], loopback,
+                apps: new[] { other });
+            using (var check = SystemTunnel.Launch(job, SystemTunnel.EnginePath, "check", tun, token))
+                Assert(check.WaitForExit(7000) && check.ExitCode == 0, "Engine rejected the process rule.");
+            foreach (bool selected in new[] { true, false })
+            {
+                var config = serializer.Deserialize<Dictionary<string, object>>(SystemTunnel.Config(creds, 10808, 0,
+                    null, new string[0], loopback, ipv4Only: true, apps: new[] { selected ? own.ToLowerInvariant() : other }));
+                var route = (Dictionary<string, object>)config["route"];
+                var rules = (System.Collections.ArrayList)route["rules"];
+                var appRule = rules.Cast<Dictionary<string, object>>().Single(rule => rule.ContainsKey("process_path_regex"));
+                Assert((string)appRule["inbound"] == "sg-system" && (string)route["final"] == "sg" &&
+                    ((System.Collections.ArrayList)appRule["port_range"]).Cast<string>().SequenceEqual(new[] { "1:52", "54:852", "854:65535" }),
+                    "The exception must not include DNS, the local proxy or other traffic.");
+                ((System.Collections.ArrayList)config["outbounds"])[0] = new { type = "block", tag = "sg" };
+                var destination = Listen();
+                try
+                {
+                    int end = Endpoint(destination).Port;
+                    int port = RandomPort();
+                    config["inbounds"] = new object[] { new { type = "direct", tag = "sg-system", listen = "127.0.0.1",
+                        listen_port = port, override_address = "127.0.0.1", override_port = end } };
+                    using (var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, end)))
+                    using (var engine = SystemTunnel.Launch(job, SystemTunnel.EnginePath, "run", serializer.Serialize(config), token))
+                    {
+                        using (var client = new TcpClient(AddressFamily.InterNetwork))
+                        {
+                            Assert(WaitFor(() => { try { client.Connect(IPAddress.Loopback, port); return true; }
+                                catch (SocketException) { return false; } }, 4000), "App fixture did not bind.");
+                            ApplyTimeout(client);
+                            Write(client.GetStream(), "test");
+                            if (selected)
+                            {
+                                Assert(WaitFor(destination.Pending, 3200), "Selected process TCP did not go direct.");
+                                using (var socket = Accept(destination))
+                                    Assert(ReadExact(socket.GetStream(), 4) == "test", "Wrong TCP payload.");
+                            }
+                            else Assert(Closed(client) && !destination.Pending(), "Unselected path bypassed TCP block.");
+                        }
+                        using (var sender = new UdpClient(0))
+                        {
+                            sender.Send(new byte[] { 42 }, 1, new IPEndPoint(IPAddress.Loopback, port));
+                            Assert(WaitFor(() => receiver.Available > 0, selected ? 3200 : 700) == selected,
+                                "Unexpected UDP routing for selected=" + selected);
+                        }
+                        Assert(!engine.HasExited, "Test engine stopped unexpectedly.");
+                    }
+                }
+                finally { destination.Stop(); }
+            }
+        }
+        Console.WriteLine("PASS app path validation, TUN configuration and isolated TCP/UDP routing by executable path");
+    }
+
     private static void CheckSystemProfile()
     {
         Assert(SystemTunnel.VerifyEngine(SystemTunnel.EnginePath), "System engine checksum mismatch.");
@@ -1524,8 +1600,11 @@ internal static class NetworkChecks
                 .Single(button => button.Text == "Проверить обновления");
             Assert(updates.Enabled && TextRenderer.MeasureText(updates.Text, updates.Font).Width + 16 < updates.Width,
                 "The update button is blocked or clipped at launch.");
-            Assert(window.Controls.OfType<Button>().Any(control => control.Text == "Исключения для сайтов") &&
+            var exceptions = window.Controls.OfType<Button>().Single(control => control.Text == "Исключения");
+            Assert(exceptions.ContextMenuStrip.Items.Cast<ToolStripItem>().Select(item => item.Text)
+                .SequenceEqual(new[] { "Сайты и IP-адреса", "Приложения" }) &&
                 sites.Controls.OfType<TextBox>().Any(control => control.Multiline), "Site exclusions are not editable in the UI.");
+            CheckAppDialog();
             var editor = sites.Controls.OfType<TextBox>().Single();
             var import = sites.Controls.OfType<Button>().Single(control => control.Text == "Импорт из Amnezia");
             editor.Lines = new[] { "local.test", "sample.test" };
@@ -1697,6 +1776,37 @@ internal static class NetworkChecks
             Assert(window.IsDisposed, "The app stayed open after pending cleanup finished.");
         }
         Console.WriteLine("PASS tray close keeps the connection, explicit exit stops it and waits for pending cleanup");
+    }
+
+    private static void CheckAppDialog()
+    {
+        string path = Path.Combine(Path.GetTempPath(), "sg-app-test-" + Guid.NewGuid().ToString("N") + ".txt");
+        var click = typeof(Control).GetMethod("OnClick", BindingFlags.Instance | BindingFlags.NonPublic);
+        try
+        {
+            using (var dialog = new AppExclusionsDialog(path))
+            {
+                CheckBounds(dialog);
+                dialog.AddPaths(new[] { @"C:\Games\Demo\Launcher.exe", @"C:\Games\Demo\Game.exe", @"C:\games\demo\GAME.EXE" });
+                var list = dialog.Controls.OfType<ListView>().Single();
+                Assert(list.Items.Count == 2, "Duplicate app in the list.");
+                list.CreateControl();
+                var handle = list.Handle;
+                list.Items[0].Selected = true;
+                click.Invoke(dialog.Controls.OfType<Button>().Single(b => b.Text == "Убрать из списка"), new object[] { EventArgs.Empty });
+                Assert(list.Items.Count == 1 && !File.Exists(path), "Removing an app changed the saved list too soon.");
+                click.Invoke(dialog.Controls.OfType<Button>().Single(b => b.Text == "Сохранить"), new object[] { EventArgs.Empty });
+            }
+            Assert(AppExclusions.Read(path).SequenceEqual(new[] { @"C:\Games\Demo\Game.exe" }), "Wrong saved list.");
+            using (var dialog = new AppExclusionsDialog(path))
+            {
+                dialog.AddPaths(new[] { SystemTunnel.EnginePath });
+                Assert(dialog.Controls.OfType<ListView>().Single().Items.Count == 2, "Could not reload the saved list.");
+            }
+            Assert(AppExclusions.Read(path).Length == 1, "Cancel changed the saved list.");
+            Console.WriteLine("PASS application exceptions dialog add, deduplicate, remove, save, reopen and cancel");
+        }
+        finally { if (File.Exists(path)) File.Delete(path); }
     }
 
     private static void CheckBounds(Control parent)

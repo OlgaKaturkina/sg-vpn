@@ -18,7 +18,7 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("SG VPN")]
 [assembly: AssemblyDescription("HTTP proxy client for the dedicated Singapore exit")]
 [assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.7.0")]
+[assembly: AssemblyFileVersion("2.0.8.0")]
 
 internal sealed class SgWindow : Form
 {
@@ -153,14 +153,20 @@ internal sealed class SgWindow : Form
         closeApp.AccessibleDescription = "Отключает SG VPN, снимает его Kill Switch и завершает приложение.";
         closeApp.Click += delegate { ExitApplication(); };
 
-        var heading = Label(this, "Подключение", 298, 20, 150, 38);
+        var heading = Label(this, "Подключение", 298, 20, 178, 38);
         heading.Font = SgFonts.Display(16f);
         heading.BackColor = Paper;
         settings = new ConnectionSettingsDialog();
-        var openSettings = Button(this, "Настройки", "gear", 449, 22, 106, 36, false);
+        var openSettings = Button(this, "Настройки", "gear", 478, 22, 132, 36, false);
         openSettings.Click += delegate { settings.ShowDialog(this); };
-        var sites = Button(this, "Исключения для сайтов", "sites", 562, 22, 214, 36, false);
-        sites.Click += delegate { using (var dialog = new SiteExclusionsDialog()) dialog.ShowDialog(this); };
+        var exclusions = Button(this, "Исключения", "sites", 618, 22, 158, 36, false);
+        var choices = new ContextMenuStrip { Renderer = new Win11MenuRenderer(), ShowImageMargin = false };
+        choices.Items.Add("Сайты и IP-адреса", null, delegate { using (var dialog = new SiteExclusionsDialog()) dialog.ShowDialog(this); });
+        choices.Items.Add("Приложения", null, delegate { using (var dialog = new AppExclusionsDialog()) dialog.ShowDialog(this); });
+        exclusions.ContextMenuStrip = choices;
+        exclusions.AccessibleDescription = "Выберите исключения для сайтов или приложений.";
+        exclusions.Click += delegate { choices.Show(exclusions, 0, exclusions.Height); };
+        exclusions.Disposed += delegate { choices.Dispose(); };
 
         var modeLabel = Label(settings, "Режим", 38, 81, 84, 24);
         modeLabel.Font = SgFonts.Semibold(10f);

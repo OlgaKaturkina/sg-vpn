@@ -14,7 +14,7 @@ internal static class SiteExclusions
     internal const string DirectDomainSuffix = ".ru";
     internal static readonly int[] WebPorts = { 80, 443 };
     private static readonly char[] UrlDelimiters = { '/', '?', '#' };
-    private static readonly string DirectoryPath = Path.Combine(
+    internal static readonly string DirectoryPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SG VPN Public");
     private static readonly string ListPath = Path.Combine(DirectoryPath, "SiteExclusions.txt");
     internal static readonly string CachePath = Path.Combine(DirectoryPath, "SiteAddresses.db");
@@ -28,13 +28,18 @@ internal static class SiteExclusions
 
     internal static void Save(string[] domains)
     {
-        Directory.CreateDirectory(DirectoryPath);
-        string temp = ListPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        SaveList(ListPath, domains);
+    }
+
+    internal static void SaveList(string path, string[] lines)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllLines(temp, domains, new UTF8Encoding(false));
-            if (File.Exists(ListPath)) File.Replace(temp, ListPath, null);
-            else File.Move(temp, ListPath);
+            File.WriteAllLines(temp, lines, new UTF8Encoding(false));
+            if (File.Exists(path)) File.Replace(temp, path, null);
+            else File.Move(temp, path);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
